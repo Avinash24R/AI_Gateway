@@ -1,8 +1,75 @@
-use axum::{Router, routing::{Route, get}, http::StatusCode, response::IntoResponse};
+use axum::{Router, routing::{get}, http::StatusCode, response::IntoResponse};
+use serde::{Deserialize, Serialize};
 
+// --------------Request------------------
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatRequest {
+    model: String,
+    messages: Vec<ChatMessageRequsest>,
 
+    #[serde(default)]
+    stream: bool,
 
+    max_token: Option<u32>,
+    temp: Option<f32>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatMessageRequsest{
+    role : String,
+    content: String,
+}
 
+//---------- Response ----------------
+#[derive(Debug, Serialize)]
+struct ChatResponse{
+    id: String,
+    object: String,
+    created: u64,
+    model: String,
+    choice: Vec<ChatChoice>,
+    useage: Useage,
+}
+#[derive(Debug, Serialize)]
+struct ChatChoice{
+    index: u32,
+    message: ChatMessageResponse,
+    finish_reason: String,
+}
+#[derive(Debug, Serialize)]
+struct ChatMessageResponse{
+    role : String,
+    content: String,
+}
+#[derive(Debug, Serialize)]
+struct  Useage{
+    prompt_token: u32,
+    completion_token: u32,
+    total_token: u32,
+}
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn parse_valid_req(){
+        let json = r#"{
+            "model": "llama3.2",
+            "messages": [
+                {"role":  "user", "content": "Hello , I need to understand Rust Borrowing  rules and how to use them in real code."}
+            ]
+        }"#;
+        let req : ChatRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(req.model, "llama3.2");
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role , "user");
+        assert!(!req.stream);
+        assert_eq!(req.max_token, None);
+        assert_eq!(req.temp, None);
+    }
+}
 //tokio runtime, await -> pause until it complete
 #[tokio::main]
 async fn main() {
