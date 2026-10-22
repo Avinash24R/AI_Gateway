@@ -1,5 +1,9 @@
-use axum::{Router, routing::{get}, http::StatusCode, response::IntoResponse};
+use axum::{
+    Extension, Json, Router, extract::{DefaultBodyLimit, Request}, http::{HeaderMap, StatusCode, request}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
+
+};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 // --------------Request------------------
 #[derive(Debug, Deserialize)]
@@ -11,8 +15,8 @@ struct ChatCompletionRequest {
     #[serde(default)]
     stream: bool,
 
-    max_token: Option<u32>,
-    temp: Option<f32>,
+    max_tokens: Option<u32>,
+    temperature: Option<f32>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +59,18 @@ struct  Usage{
     completion_tokens: u32,
     total_tokens: u32,
 }
+
+//------------Error-----------
+#[derive(Debug, Serialize)]
+struct ApiErrorResponse{
+    error : ApiError,
+}
+#[derive(Debug, Serialize)]
+struct ApiError{
+    code: String,
+    message: String,
+    request_id: String,
+}
 #[cfg(test)]
 mod test {
     use super::*;
@@ -67,8 +83,8 @@ mod test {
                 content: "Explain backpressure".to_string(),
             }],
             stream: false,
-            max_token: Some(256),
-            temp: Some(0.7),
+            max_tokens: Some(256),
+            temperature: Some(0.7),
         }
     }
 
@@ -86,8 +102,8 @@ mod test {
         assert_eq!(req.messages.len(), 1);
         assert_eq!(req.messages[0].role , ChatRole::User);
         assert!(!req.stream);
-        assert_eq!(req.max_token, None);
-        assert_eq!(req.temp, None);
+        assert_eq!(req.max_tokens, None);
+        assert_eq!(req.temperature, None);
     }
     #[test]
     fn reponse_serializes_to_json(){
@@ -125,13 +141,13 @@ mod test {
     #[test]
     fn zer_max_token(){
         let mut req = valid_request();
-        req.max_token = Some(0);
+        req.max_tokens = Some(0);
         assert!(req.validate().is_err());
     }
     #[test]
     fn excessive_temperature_fails(){
         let mut req = valid_request();
-        req.temp = Some(3.0);
+        req.temperature = Some(3.0);
         assert!(req.validate().is_err());
     }
 }
@@ -153,17 +169,13 @@ impl ChatCompletionRequest {
             if len == 0 || len > 16000{
                 return Err("message content must contain 1 to 16000 characters");
             }
-
-            match msg.role {
-                ChatRole::System | ChatRole::User | ChatRole::Assistant => {}
-            }
         }
-        if let Some(max_tokens) = self.max_token{
-                if !(1..2048).contains(&max_tokens){
+        if let Some(max_tokens) = self.max_tokens{
+                if !(1..=2048).contains(&max_tokens){
                     return  Err("max_tokens must be between 1 to 2048");
                 }
             }
-        if let Some(temp) = self.temp{
+        if let Some(temp) = self.temperature{
                 if !temp.is_finite() || !(0.0..=2.0).contains(&temp){
                     return  Err("temperature must be between 0.0 and 2.0");
                 }
@@ -172,11 +184,56 @@ impl ChatCompletionRequest {
      
     }
 }
-//tokio runtime, await -> pause until it complete
+
+
+async fn health() -> impl IntoResponse{
+    (StatusCode::OK, "task is alive");
+}
+
+async fn chat_completions(
+    Extension(request_id): Extension<String>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> impl IntoResponse {
+
+    match req.validate() {
+        Ok(_) => (StatusCode::OK, Json("Request is valid".to_string())).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorResponse {
+                error: ApiError {
+                    code: "invalid_request".to_string(),
+                    message: err.to_string(),
+                    request_id,
+                },
+            }),
+        )
+            .into_response(),
+    }
+}
+
+async fn request_id_middleware(mut req: Request, next: Next) -> Response{
+    let request_id = Uuid::new_v4().to_string();
+
+    req.extensions_mut().insert(request_id.clone());
+
+    let mut response = next.run(req).await;
+
+    response.headers_mut().insert(
+        "x-request-id", 
+        request_id.parse().unwrap(),
+    );
+
+    response
+}
+
+//tokio runtime, await -> execute the future
 #[tokio::main]
 async fn main() {
     let app = Router::new()
-                .route("/health", get(health));
+                .route("/health", get(health))
+                .route("/v1/chat/completions", post(chat_completions))
+                .layer(DefaultBodyLimit::max(256 * 1024))
+                .layer(middleware::from_fn(request_id_middleware));
                                 
 
     let listner = tokio::net::TcpListener::bind("0.0.0.0:3421").await.unwrap();
@@ -191,6 +248,4 @@ async fn main() {
     print!("task is runing on http://localhost:3421");
     axum::serve(listner,app).await.unwrap();
 }
-async fn health() -> impl IntoResponse{
-    (StatusCode::OK, "task is alive");
-}
+

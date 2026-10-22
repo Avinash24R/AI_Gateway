@@ -12,3 +12,4 @@ tokio = {
     features = ["full"]
 }
 tower = "0.5.3"
+uuid = { version = "1.28.0", features = ["v4"] }
