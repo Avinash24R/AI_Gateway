@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Json, Router, extract::{DefaultBodyLimit, Request}, http::{HeaderMap, StatusCode, request}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
+    Extension, Json, Router, extract::{DefaultBodyLimit, Request}, http::{HeaderMap, StatusCode, request, status}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
 
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,22 @@ struct  Usage{
 }
 
 //------------Error-----------
+#[derive(Debug)]
+struct AppError {
+    kind: AppErrorKind,
+    request_id: String,
+}
+
+#[derive(Debug)]
+enum AppErrorKind{
+    InvalidRequest(&'static str),
+    InvalidJson,
+    RequestBodyTooLarge,
+    UpstreamTimeout,
+    UpstreamFailure,
+    InternalServerError,
+
+}
 #[derive(Debug, Serialize)]
 struct ApiErrorResponse{
     error : ApiError,
@@ -185,6 +201,61 @@ impl ChatCompletionRequest {
     }
 }
 
+impl AppError{
+    fn details(&self) -> (StatusCode, &'static str, &'static str){
+        match &self.kind{
+            AppErrorKind::InvalidRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                *message,
+            ),
+            AppErrorKind::InvalidJson => (
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "Invalid Json request body",
+            ),
+            AppErrorKind::RequestBodyTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_body_too_large",
+                "Request body exceeds the allow size",
+            ),
+            AppErrorKind::UpstreamFailure => (
+                StatusCode::BAD_GATEWAY,
+                "upstream_failure",
+                "The upstream service failed",
+            ),
+            AppErrorKind::UpstreamTimeout => (
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                "The upstream service timed",
+            ),
+            AppErrorKind::InternalServerError => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_server_error",
+                "Something went wrong in the server",
+            ),
+        }
+
+    }
+}
+
+//making IntoResponse for AppError
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = self.details();
+
+        let body = ApiErrorResponse {
+            error: ApiError {
+                code: code.to_string(),
+                message: message.to_string(),
+                request_id: self.request_id,
+            },
+        };
+
+        (status, Json(body)).into_response()
+    }
+}
 
 async fn health() -> impl IntoResponse{
     (StatusCode::OK, "task is alive");
@@ -194,20 +265,13 @@ async fn chat_completions(
     Extension(request_id): Extension<String>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> impl IntoResponse {
-
     match req.validate() {
-        Ok(_) => (StatusCode::OK, Json("Request is valid".to_string())).into_response(),
-        Err(err) => (
-            StatusCode::BAD_REQUEST,
-            Json(ApiErrorResponse {
-                error: ApiError {
-                    code: "invalid_request".to_string(),
-                    message: err.to_string(),
-                    request_id,
-                },
-            }),
-        )
-            .into_response(),
+        Ok(()) => (StatusCode::OK, Json("Request is valid".to_string())).into_response(),
+        Err(err) => AppError {
+            kind: AppErrorKind::InvalidRequest(err),
+            request_id,
+        }
+        .into_response(),
     }
 }
 
