@@ -1,12 +1,21 @@
-use axum::{
-    Extension, Json, Router, extract::{DefaultBodyLimit, Request}, http::{HeaderMap, StatusCode, request, status}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
+use std::time::Duration;
 
+use axum::{
+    Extension, 
+    Json, 
+    Router, extract::{DefaultBodyLimit, Request}, 
+    http::{HeaderMap, StatusCode, request, status}, 
+    middleware::{self, Next}, 
+    response::{IntoResponse, Response}, 
+    routing::{get, post},
+    extract::State,
 };
+use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 // --------------Request------------------
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ChatCompletionRequest {
     model: String,
@@ -18,7 +27,7 @@ struct ChatCompletionRequest {
     max_tokens: Option<u32>,
     temperature: Option<f32>,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ChatMessageRequsest{
     role : ChatRole,
@@ -31,7 +40,13 @@ enum ChatRole {
     User,
     Assistant,
 }
+#[derive(Serialize)]
+struct OllamaChatRequest<'a>{
+    model: &'a str,
+    messages: &'a [ChatMessageRequsest],
+    stream: bool,
 
+}
 //---------- Response ----------------
 #[derive(Debug, Serialize)]
 struct ChatResponse{
@@ -60,13 +75,13 @@ struct  Usage{
     total_tokens: u32,
 }
 
+
 //------------Error-----------
 #[derive(Debug)]
 struct AppError {
     kind: AppErrorKind,
     request_id: String,
 }
-
 #[derive(Debug)]
 enum AppErrorKind{
     InvalidRequest(&'static str),
@@ -87,6 +102,13 @@ struct ApiError{
     message: String,
     request_id: String,
 }
+//--------------- App state ----------
+#[derive(Clone)]
+pub struct AppState {
+    pub client : Client,
+    pub baseUrl: String,
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -257,16 +279,51 @@ impl IntoResponse for AppError {
     }
 }
 
+
+impl AppState {
+    pub fn new(base_url: impl Into<String>) -> Self{
+        let client = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .expect("failed to build reqwest client");
+
+        Self { client, baseUrl: base_url.into() }
+    }
+}
 async fn health() -> impl IntoResponse{
     (StatusCode::OK, "task is alive");
 }
 
 async fn chat_completions(
+    State(state): State<AppState>,
     Extension(request_id): Extension<String>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> impl IntoResponse {
     match req.validate() {
-        Ok(()) => (StatusCode::OK, Json("Request is valid".to_string())).into_response(),
+        Ok(()) => {
+            let url = format!("{}/api/chat", state.baseUrl);
+
+            let upstream_req = OllamaChatRequest {
+                model: &req.model,
+                messages: &req.messages,
+                stream: false,
+            };
+            let result = state
+                        .client
+                        .post(&url)
+                        .json(&upstream_req)
+                        .send()
+                        .await;
+            match result {
+                Ok(response) => {
+                    print!("Ollama Status : {}", response.status());
+                }
+                Err(error) => {
+                    eprintln!("Ollama request failed: {error}");
+                }
+            }
+            (StatusCode::OK, Json("Request is valid".to_string())).into_response()
+        },
         Err(err) => AppError {
             kind: AppErrorKind::InvalidRequest(err),
             request_id,
@@ -293,11 +350,13 @@ async fn request_id_middleware(mut req: Request, next: Next) -> Response{
 //tokio runtime, await -> execute the future
 #[tokio::main]
 async fn main() {
+    let state = AppState::new("http://localhost:11434");
     let app = Router::new()
                 .route("/health", get(health))
                 .route("/v1/chat/completions", post(chat_completions))
                 .layer(DefaultBodyLimit::max(256 * 1024))
-                .layer(middleware::from_fn(request_id_middleware));
+                .layer(middleware::from_fn(request_id_middleware))
+                .with_state(state);
                                 
 
     let listner = tokio::net::TcpListener::bind("0.0.0.0:3421").await.unwrap();
