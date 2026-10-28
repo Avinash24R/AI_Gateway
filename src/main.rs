@@ -1,14 +1,7 @@
 use std::time::Duration;
 
 use axum::{
-    Extension, 
-    Json, 
-    Router, extract::{DefaultBodyLimit, Request}, 
-    http::{HeaderMap, StatusCode, request, status}, 
-    middleware::{self, Next}, 
-    response::{IntoResponse, Response}, 
-    routing::{get, post},
-    extract::State,
+    Extension, Json, Router, extract::{DefaultBodyLimit, Request, State, rejection::{self, JsonRejection}}, http::{HeaderMap, StatusCode, request, status}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -74,7 +67,19 @@ struct  Usage{
     completion_tokens: u32,
     total_tokens: u32,
 }
-
+#[derive(Debug, Deserialize)]
+struct  OllamaChatReponse {
+    model: String,
+    message: OllamaMessage,
+    done: bool,
+    prompt_eval_count : Option<u32>,
+    eval_count: Option<u32>,
+}
+#[derive(Debug, Deserialize)]
+struct OllamaMessage{
+    role: String,
+    content: String,
+}
 
 //------------Error-----------
 #[derive(Debug)]
@@ -291,14 +296,29 @@ impl AppState {
     }
 }
 async fn health() -> impl IntoResponse{
-    (StatusCode::OK, "task is alive");
+    (StatusCode::OK, "task is alive")
 }
 
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(request_id): Extension<String>,
-    Json(req): Json<ChatCompletionRequest>,
+    req: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> impl IntoResponse {
+    let req = match req {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            let kind = if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                AppErrorKind::RequestBodyTooLarge
+            }else{
+                AppErrorKind::InvalidJson
+            };
+            return AppError {
+                kind,
+                request_id,
+            }
+            .into_response();
+        }
+    };
     match req.validate() {
         Ok(()) => {
             let url = format!("{}/api/chat", state.baseUrl);
@@ -316,19 +336,89 @@ async fn chat_completions(
                         .await;
             match result {
                 Ok(response) => {
-                    print!("Ollama Status : {}", response.status());
+                    if response.status().is_success() {
+                        match response.json::<OllamaChatReponse>().await {
+                            Ok(upstream_response) => {
+                                let prompt_tokens = upstream_response
+                                                .prompt_eval_count
+                                                .unwrap_or(0);
+
+                                let completion_tokens = upstream_response
+                                    .eval_count
+                                    .unwrap_or(0);
+                                let body = ChatResponse {
+                                    id: format!("chat.completion-{}", Uuid::new_v4()),
+                                    object: "chat.completion".to_string(),
+                                    created: std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap()
+                                            .as_secs(),
+                                    model: upstream_response.model,
+                                    choices: vec![ChatChoice {
+                                        index: 0,
+                                        message: ChatMessageResponse { 
+                                            role: upstream_response.message.role, 
+                                            content: upstream_response.message.content 
+                                        },
+                                        finish_reason: "stop".to_string(),
+                                    }],
+                                    usage : Usage { 
+                                        prompt_tokens: prompt_tokens, 
+                                        completion_tokens: completion_tokens, 
+                                        total_tokens: prompt_tokens + completion_tokens,
+                                    },
+                                };
+
+                                return (StatusCode::OK, Json(body)).into_response();
+                            }
+                            Err(error) => {
+                                return AppError {
+                                    kind: AppErrorKind::UpstreamFailure,
+                                    request_id,
+                                }
+                                .into_response();
+                            }
+                        }
+                    }else {
+                        return AppError {
+                            kind : AppErrorKind::UpstreamFailure,
+                            request_id,
+                        }
+                        .into_response();
+                    }
                 }
                 Err(error) => {
-                    eprintln!("Ollama request failed: {error}");
+                    if error.is_timeout() {
+                        return AppError{
+                            kind: AppErrorKind::UpstreamTimeout,
+                            request_id,
+                        }
+                        .into_response();
+                    }
+                    if error.is_connect() {
+                        
+                        return AppError {
+                            kind: AppErrorKind::UpstreamFailure,
+                            request_id,
+                        }
+                        .into_response();
+                    }
+
+                    return AppError {
+                        kind: AppErrorKind::UpstreamFailure,
+                        request_id,
+                    }
+                    .into_response();
                 }
             }
-            (StatusCode::OK, Json("Request is valid".to_string())).into_response()
         },
-        Err(err) => AppError {
-            kind: AppErrorKind::InvalidRequest(err),
-            request_id,
+        Err(err) => {
+            return AppError {
+                kind: AppErrorKind::InvalidRequest(err),
+                request_id,
+            }
+            .into_response();
         }
-        .into_response(),
     }
 }
 
