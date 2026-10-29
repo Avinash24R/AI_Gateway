@@ -1,11 +1,16 @@
-use std::time::Duration;
+use std::{net::Shutdown::Read, time::Duration};
 
 use axum::{
     Extension, Json, Router, extract::{DefaultBodyLimit, Request, State, rejection::{self, JsonRejection}}, http::{HeaderMap, StatusCode, request, status}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post},
 };
-use reqwest::Client;
+use rand::Rng;
+use reqwest::{Client, redirect::Attempt};
 use serde::{Deserialize, Serialize};
+use tokio::time::Sleep;
+use tower::retry::backoff;
 use uuid::Uuid;
+
+use crate::RetryOutcome::UpstreamTimeout;
 
 // --------------Request------------------
 #[derive(Debug, Deserialize, Serialize)]
@@ -87,7 +92,7 @@ struct AppError {
     kind: AppErrorKind,
     request_id: String,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum AppErrorKind{
     InvalidRequest(&'static str),
     InvalidJson,
@@ -95,7 +100,15 @@ enum AppErrorKind{
     UpstreamTimeout,
     UpstreamFailure,
     InternalServerError,
+    ModelUnavailable,
+    RetryableConnectionFailure,
 
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RetryOutcome {
+    RetryableConnectionFailure,
+    UpstreamTimeout,
+    Permanent(AppErrorKind),
 }
 #[derive(Debug, Serialize)]
 struct ApiErrorResponse{
@@ -195,6 +208,15 @@ mod test {
     }
 }
 
+impl RetryOutcome {
+    fn app_error_kind(&self) -> AppErrorKind {
+        match self {
+            Self::RetryableConnectionFailure => AppErrorKind::RetryableConnectionFailure,
+            Self::UpstreamTimeout => AppErrorKind::UpstreamTimeout,
+            Self::Permanent(kind) => kind.clone(),
+        }
+    }
+}
 
 impl ChatCompletionRequest {
     fn validate (&self) -> Result<(), &'static str>{
@@ -261,6 +283,16 @@ impl AppError{
                 "internal_server_error",
                 "Something went wrong in the server",
             ),
+            AppErrorKind::ModelUnavailable => (
+                StatusCode::BAD_GATEWAY,
+                "model_unavailable",
+                "The requested model is unavailable",
+            ),
+            AppErrorKind::RetryableConnectionFailure => (
+                StatusCode::BAD_GATEWAY,
+                "retryable_connection_failure",
+                "The upstream service could not be reached"
+            )
         }
 
     }
@@ -286,14 +318,120 @@ impl IntoResponse for AppError {
 
 
 impl AppState {
+    //connet_timeout : limit how long client wait to establish the connection
+    // timeout : limit the overall request , including waiting for ollama response
+    //adjust them based on you latency
     pub fn new(base_url: impl Into<String>) -> Self{
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
 
         Self { client, baseUrl: base_url.into() }
     }
+}
+
+async fn call_ollama_once(
+    state: &AppState,
+    url: &str,
+    request: &OllamaChatRequest<'_>,
+   
+) ->  Result<OllamaChatReponse, RetryOutcome> {
+    let response = state
+                .client
+                .post(url)
+                .json(request)
+                .send()
+                .await
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        RetryOutcome::UpstreamTimeout
+                    } else if  error.is_connect(){
+                        RetryOutcome::RetryableConnectionFailure
+                    } else {
+                        RetryOutcome::Permanent(AppErrorKind::UpstreamFailure)
+                    }
+                })?;
+        if !response.status().is_success() {
+            let kind = match response.status() {
+                StatusCode::NOT_FOUND => AppErrorKind::ModelUnavailable,
+                _ => AppErrorKind::UpstreamFailure,
+            };
+            return Err(RetryOutcome::Permanent(kind))
+        }
+
+        response
+            .json::<OllamaChatReponse>()
+            .await
+            .map_err(|_| RetryOutcome::Permanent(AppErrorKind::UpstreamFailure))
+
+}
+fn retry_delay(attempt: u32) -> Duration{
+    let jitter_ms = rand::rng().random_range(0..=64u64);
+    let base = Duration::from_millis(100).saturating_mul(attempt.max(1));
+    let delay = base + Duration::from_millis(jitter_ms);
+    delay.min(Duration::from_secs(1))
+}
+
+async fn call_ollama_wtih_retry_at_dealine (
+    state: &AppState,
+    url: &str,
+    request : &OllamaChatRequest<'_>,
+    overall_deadline: tokio::time::Instant,
+) -> Result<OllamaChatReponse, RetryOutcome> {
+    let mut attempt = 0u32;
+    let mut last_error : Option<RetryOutcome> = None;
+
+    loop {
+        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(last_error.unwrap_or(RetryOutcome::UpstreamTimeout));
+        }
+        if attempt >= 2 {
+            return Err(last_error.unwrap_or(RetryOutcome::UpstreamTimeout));
+        }
+        match tokio::time::timeout(remaining, call_ollama_once(state, url, request)).await {
+            Ok(Ok(response)) => return Ok(response),
+
+            Ok(Err(err)) => match err {
+                RetryOutcome::RetryableConnectionFailure => {
+                    if attempt >= 2 {
+                        return Err(last_error.unwrap_or(RetryOutcome::RetryableConnectionFailure));
+                    }
+                    let backoff = retry_delay(attempt + 1);
+                    let Sleep_for = backoff.min(remaining);
+                    if Sleep_for ==  Duration::ZERO {
+                        return Err(RetryOutcome::UpstreamTimeout);
+                    }
+                    tokio::time::sleep(Sleep_for).await;
+
+                    last_error = Some(RetryOutcome::RetryableConnectionFailure);
+                    attempt += 1;
+                    continue;
+                }
+                err => {
+                    last_error = Some(err.clone());
+                    return Err(err);
+                }
+            },
+            Err(_) => {
+                return Err(RetryOutcome::UpstreamTimeout);
+            }
+        }
+
+    }
+    Err(last_error.unwrap_or(RetryOutcome::UpstreamTimeout))
+
+}
+
+async fn call_ollama_with_retry (
+    state: &AppState,
+    url: &str,
+    request : &OllamaChatRequest<'_>,
+) -> Result<OllamaChatReponse, RetryOutcome> {
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    call_ollama_wtih_retry_at_dealine(state, url, request, overall_deadline).await
 }
 async fn health() -> impl IntoResponse{
     (StatusCode::OK, "task is alive")
@@ -328,90 +466,41 @@ async fn chat_completions(
                 messages: &req.messages,
                 stream: false,
             };
-            let result = state
-                        .client
-                        .post(&url)
-                        .json(&upstream_req)
-                        .send()
-                        .await;
-            match result {
-                Ok(response) => {
-                    if response.status().is_success() {
-                        match response.json::<OllamaChatReponse>().await {
-                            Ok(upstream_response) => {
-                                let prompt_tokens = upstream_response
-                                                .prompt_eval_count
-                                                .unwrap_or(0);
 
-                                let completion_tokens = upstream_response
-                                    .eval_count
-                                    .unwrap_or(0);
-                                let body = ChatResponse {
-                                    id: format!("chat.completion-{}", Uuid::new_v4()),
-                                    object: "chat.completion".to_string(),
-                                    created: std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap()
-                                            .as_secs(),
-                                    model: upstream_response.model,
-                                    choices: vec![ChatChoice {
-                                        index: 0,
-                                        message: ChatMessageResponse { 
-                                            role: upstream_response.message.role, 
-                                            content: upstream_response.message.content 
-                                        },
-                                        finish_reason: "stop".to_string(),
-                                    }],
-                                    usage : Usage { 
-                                        prompt_tokens: prompt_tokens, 
-                                        completion_tokens: completion_tokens, 
-                                        total_tokens: prompt_tokens + completion_tokens,
-                                    },
-                                };
-
-                                return (StatusCode::OK, Json(body)).into_response();
-                            }
-                            Err(error) => {
-                                return AppError {
-                                    kind: AppErrorKind::UpstreamFailure,
-                                    request_id,
-                                }
-                                .into_response();
-                            }
-                        }
-                    }else {
-                        return AppError {
-                            kind : AppErrorKind::UpstreamFailure,
-                            request_id,
-                        }
-                        .into_response();
-                    }
+            match call_ollama_with_retry(&state, &url, &upstream_req).await {
+                Ok(upstream_response) => {
+                    let prompt_tokens = upstream_response.eval_count.unwrap_or(0);
+                    let completion_tokens = upstream_response.eval_count.unwrap_or(0);
+                    let body = ChatResponse {
+                        id: format!("chat.completion-{}", Uuid::new_v4()),
+                        object: "chat.completion".to_string(),
+                        created: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_secs(),
+                        model: upstream_response.model,
+                        choices: vec![ChatChoice {
+                            index: 0,
+                            message: ChatMessageResponse { 
+                                role: upstream_response.message.role, 
+                                content: upstream_response.message.content 
+                            },
+                            finish_reason: "stop".to_string(),
+                        }],
+                        usage : Usage { 
+                            prompt_tokens: prompt_tokens, 
+                            completion_tokens: completion_tokens, 
+                            total_tokens: prompt_tokens + completion_tokens,
+                        },
+                    };
+                    return (StatusCode::OK, Json(body)).into_response();
                 }
-                Err(error) => {
-                    if error.is_timeout() {
-                        return AppError{
-                            kind: AppErrorKind::UpstreamTimeout,
-                            request_id,
-                        }
-                        .into_response();
-                    }
-                    if error.is_connect() {
-                        
-                        return AppError {
-                            kind: AppErrorKind::UpstreamFailure,
-                            request_id,
-                        }
-                        .into_response();
-                    }
-
-                    return AppError {
-                        kind: AppErrorKind::UpstreamFailure,
-                        request_id,
-                    }
-                    .into_response();
+                Err(otucome) => {
+                    let kind = otucome.app_error_kind();
+                    return AppError {kind, request_id}.into_response();
                 }
             }
-        },
+        }
         Err(err) => {
             return AppError {
                 kind: AppErrorKind::InvalidRequest(err),
