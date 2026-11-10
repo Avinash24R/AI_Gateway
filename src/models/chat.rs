@@ -1,0 +1,218 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessageRequest>,
+    #[serde(default)]
+    pub stream: bool,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessageRequest {
+    pub role: ChatRole,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Serialize)]
+pub struct OllamaChatRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [ChatMessageRequest],
+    pub stream: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatResponse {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<ChatChoice>,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatChoice {
+    pub index: u32,
+    pub message: ChatMessageResponse,
+    pub finish_reason: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChatMessageResponse {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Usage {
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub total_tokens: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OllamaChatResponse {
+    pub model: String,
+    pub message: OllamaMessage,
+    pub done: bool,
+    pub prompt_eval_count: Option<u32>,
+    pub eval_count: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OllamaMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatCompletionRequest {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.model.trim().is_empty() || self.model.chars().count() > 64 {
+            return Err("model must contain 1 to 64 characters");
+        }
+
+        if self.messages.len() > 50 || self.messages.is_empty() {
+            return Err("must must contain 1 to 50 items");
+        }
+
+        for msg in &self.messages {
+            let len = msg.content.chars().count();
+
+            if len == 0 || len > 16000 {
+                return Err("message content must contain 1 to 16000 characters");
+            }
+        }
+
+        if let Some(max_tokens) = self.max_tokens {
+            if !(1..=2048).contains(&max_tokens) {
+                return Err("max_tokens must be between 1 to 2048");
+            }
+        }
+
+        if let Some(temp) = self.temperature {
+            if !temp.is_finite() || !(0.0..=2.0).contains(&temp) {
+                return Err("temperature must be between 0.0 and 2.0");
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_request() -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: "llama3.3".to_string(),
+            messages: vec![ChatMessageRequest {
+                role: ChatRole::User,
+                content: "Explain backpressure".to_string(),
+            }],
+            stream: false,
+            max_tokens: Some(256),
+            temperature: Some(0.7),
+        }
+    }
+
+    #[test]
+    fn parse_valid_req() {
+        let json = r#"{
+            "model": "llama3.2",
+            "messages": [
+                {"role": "user", "content": "Hello, I need to understand Rust borrowing rules."}
+            ]
+        }"#;
+
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+
+        assert_eq!(req.model, "llama3.2");
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, ChatRole::User);
+        assert!(!req.stream);
+        assert_eq!(req.max_tokens, None);
+        assert_eq!(req.temperature, None);
+    }
+
+    #[test]
+    fn response_serializes_to_json() {
+        let rep = ChatResponse {
+            id: "chatcmpl-test".to_string(),
+            object: "chat.completion".to_string(),
+            created: 1760000000,
+            model: "llama3.2".to_string(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatMessageResponse {
+                    role: "assistant".to_string(),
+                    content: "Hello, how are you".to_string(),
+                },
+                finish_reason: "stop".to_string(),
+            }],
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+            },
+        };
+
+        let json = serde_json::to_value(&rep).unwrap();
+        assert_eq!(json["object"], "chat.completion");
+        assert_eq!(json["choices"][0]["message"]["content"], "Hello, how are you");
+        assert_eq!(json["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn valid_request_passes_validation() {
+        assert!(valid_request().validate().is_ok());
+    }
+
+    #[test]
+    fn empty_model_fails_validation() {
+        let mut req = valid_request();
+        req.model = "".to_string();
+
+        assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn invalid_role_fails() {
+        let json = r#"{
+            "model": "llama3.3",
+            "messages": [
+                {"role": "admin", "content": "Hello"}
+            ]
+        }"#;
+
+        let res = serde_json::from_str::<ChatCompletionRequest>(json);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn zero_max_token() {
+        let mut req = valid_request();
+        req.max_tokens = Some(0);
+        assert!(req.validate().is_err());
+    }
+
+    #[test]
+    fn excessive_temperature_fails() {
+        let mut req = valid_request();
+        req.temperature = Some(3.0);
+        assert!(req.validate().is_err());
+    }
+}

@@ -1,4 +1,6 @@
 /target
+.env
+STARTUP.md
 
 .vscode/
 .DS_Store/
