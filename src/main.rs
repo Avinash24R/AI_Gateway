@@ -1,7 +1,10 @@
+mod config;
 mod db;
 mod errors;
 mod models;
 mod services;
+
+use crate::config::get_optional_env;
 
 #[cfg(test)]
 mod tests {
@@ -13,8 +16,11 @@ mod tests {
 
 #[tokio::main]
 async fn main() {
-    let database_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai".to_string());
+    config::load_env();
+    let database_url = get_optional_env(
+        "DATABASE_URL",
+        "postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai",
+    );
 
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(5)
