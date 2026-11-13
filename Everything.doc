@@ -1,0 +1,14 @@
+
+## 3 Configure the gateway secret
+
+This service expects an environment variable called `GATEWAY_API_KEY` before it starts. The value must be a long random secret and must not be committed to source control.
+
+Create a local `.env` file in the project root with a value like:
+
+```env
+GATEWAY_API_KEY=your-long-random-secret
+```
+
+The reason for this is security: the gateway key is an authentication secret. If it is hardcoded in the app or checked into Git, anyone with repository access can reuse it. Keeping it in the environment lets the runtime inject the secret at startup without exposing it in source code.
+
+Never commit `.env` to Git. The project already ignores it in `.gitignore`.

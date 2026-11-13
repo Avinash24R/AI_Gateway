@@ -1,10 +1,11 @@
+mod auth;
 mod config;
 mod db;
 mod errors;
 mod models;
 mod services;
 
-use crate::config::get_optional_env;
+use crate::config::{get_optional_env, load_env, AppSettings};
 
 #[cfg(test)]
 mod tests {
@@ -16,7 +17,7 @@ mod tests {
 
 #[tokio::main]
 async fn main() {
-    config::load_env();
+    load_env();
     let database_url = get_optional_env(
         "DATABASE_URL",
         "postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai",
@@ -33,7 +34,8 @@ async fn main() {
         .await
         .expect("failed to apply migrations");
 
-    let app = services::ollama::create_app("http://localhost:11434", pool);
+    let settings = AppSettings::from_env();
+    let app = services::ollama::create_app("http://localhost:11434", pool, settings);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3421")
         .await
         .expect("failed to bind to port 3421");

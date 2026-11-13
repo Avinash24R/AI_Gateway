@@ -1,0 +1,45 @@
+# API key auth flow
+
+What I read:
+- The app already loads `GATEWAY_API_KEY` through the config layer.
+- The app state already carries the configured settings.
+- The chat route is the main protected endpoint.
+
+What I designed:
+- Read the token from `Authorization: Bearer <key>`.
+- Accept `X-API-Key` as a backup if needed.
+- Compare it with the configured secret using constant-time comparison.
+- Return a clean `401 Unauthorized` response if the key is missing or wrong.
+- Keep the secret in `.env` only and never in source code.
+
+Why:
+- Secrets should not live in the repo.
+- A failed auth should be explicit and easy to debug.
+- Constant-time compare helps avoid secret timing leaks.
+
+Example request:
+
+POST /v1/chat/completions
+Authorization: Bearer YOUR_API_KEY
+Content-Type: application/json
+
+Code snapshot:
+
+```rust
+let provided = extract_api_key(request.headers());
+let expected = state.settings.gateway_api_key.as_bytes();
+let is_valid = provided.len() == expected.len()
+    && bool::from(provided.as_bytes().ct_eq(expected));
+```
+
+How I built it:
+1. Read the header and extract the token.
+2. Validate the format and secret.
+3. Reject bad requests with a clear 401 JSON message.
+4. Apply the check only to the chat route so health checks stay public.
+
+Keep this in your local `.env` file:
+
+GATEWAY_API_KEY=your-long-random-secret
+
+Do not commit `.env` to Git.
