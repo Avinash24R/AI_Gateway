@@ -22,6 +22,7 @@ pub enum AppErrorKind {
     InternalServerError,
     ModelUnavailable,
     RetryableConnectionFailure,
+    Unauthorized,
 }
 
 #[derive(Debug, Serialize)]
@@ -47,6 +48,7 @@ impl AppErrorKind {
             Self::RequestBodyTooLarge => "request_body_too_large",
             Self::InternalServerError => "internal_server_error",
             Self::ModelUnavailable => "model_unavailable",
+            Self::Unauthorized => "unauthorized",
         }
     }
 }
@@ -93,6 +95,11 @@ impl AppError {
                 StatusCode::BAD_GATEWAY,
                 "upstream_failure",
                 "The upstream service could not be reached",
+            ),
+            AppErrorKind::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Invalid or missing API key",
             ),
         }
     }

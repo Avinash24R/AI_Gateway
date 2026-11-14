@@ -1,6 +1,8 @@
 /target
 .env
 STARTUP.md
+auth.doc
+rateLimiting.doc
 
 .vscode/
 .DS_Store/

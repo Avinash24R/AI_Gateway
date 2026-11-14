@@ -14,13 +14,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::api_key::require_api_key,
-    config::AppSettings,
-    db::repository::{ChatRepository, NewChatRequest},
-    errors::app_error::{map_json_rejection, AppError, AppErrorKind},
-    models::chat::{
-        ChatCompletionRequest, ChatMessageRequest, ChatResponse, ChatChoice, ChatMessageResponse,
-        ChatRole, OllamaChatRequest, OllamaChatResponse, Usage,
+    auth::middleware::auth_middleware, config::AppSettings, db::repository::{ChatRepository, NewChatRequest}, errors::app_error::{AppError, AppErrorKind, map_json_rejection}, models::chat::{
+        ChatChoice, ChatCompletionRequest, ChatMessageRequest, ChatMessageResponse, ChatResponse, ChatRole, OllamaChatRequest, OllamaChatResponse, Usage,
     },
 };
 
@@ -295,8 +290,11 @@ pub fn create_app(base_url: impl Into<String>, db: PgPool, settings: AppSettings
         .route("/health", get(health))
         .route(
             "/v1/chat/completions",
-            post(chat_completions).
-            route_layer(middleware::from_fn_with_state(state.clone(), require_api_key,))
+            post(chat_completions)
+            .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        )),
         )
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
