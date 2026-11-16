@@ -43,3 +43,360 @@ Keep this in your local `.env` file:
 GATEWAY_API_KEY=your-long-random-secret
 
 Do not commit `.env` to Git.
+
+---
+
+Why we needed AuthenticatedClient
+
+The middleware is responsible for checking whether the request is allowed to continue.
+It can read the header, verify the secret or JWT, and decide yes or no.
+But after that decision is made, the route handler still needs to know who the caller is.
+That is the purpose of AuthenticatedClient.
+
+Think of it like this:
+- The middleware is the security guard at the door.
+- AuthenticatedClient is the identity card the guard hands to the inside team.
+
+Without this struct, the handler would have to re-read the header and re-validate the token again.
+That is duplicate work, harder to maintain, and easy to get wrong.
+
+A good design is:
+- middleware validates the request
+- middleware creates a small trusted struct
+- middleware stores it in Axum request extensions
+- route handler reads the struct and uses it
+
+Example design:
+
+```rust
+#[derive(Clone, Debug)]
+pub struct AuthenticatedClient {
+    pub user_id: String,
+    pub email: String,
+    pub role: String,
+}
+```
+
+Then in middleware:
+
+```rust
+request.extensions_mut().insert(AuthenticatedClient {
+    user_id: claims.sub,
+    email: claims.email,
+    role: claims.role,
+});
+```
+
+Then in the handler:
+
+```rust
+async fn chat_completions(
+    Extension(client): Extension<AuthenticatedClient>,
+    State(state): State<AppState>,
+    ...
+) {
+    println!("request from {}", client.user_id);
+}
+```
+
+This keeps the route simple and clean.
+
+How we use it in the app
+
+The middleware pattern in Axum is:
+1. read and validate the token or key
+2. build a trusted identity object
+3. insert it into request extensions
+4. call next.run(request)
+
+The route can then read that object using `Extension<T>`.
+
+This means we can enforce security once in middleware and then reuse the identity in any route that needs it.
+
+The whole flow looks like this:
+
+Client -> HTTP request -> Middleware -> Validate -> Insert AuthenticatedClient -> Route handler -> Business logic
+
+This is a standard pattern in web apps and is much safer than scattering auth code inside every handler.
+
+What JWT actually is
+
+JWT is not a password.
+It is a signed token that contains claims.
+
+A JWT usually looks like this:
+
+```text
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwicm9sZSI6ImFkbWluIn0.signature
+```
+
+It has three parts:
+- Header
+- Payload
+- Signature
+
+Header:
+- tells us which algorithm was used, like HS256 or RS256
+- example: `{"alg":"HS256","typ":"JWT"}`
+
+Payload:
+- contains claims like user id, email, role, expiration time
+- example: `{"sub":"123","email":"user@example.com","role":"admin","exp":1730000000}`
+
+Signature:
+- verifies the token was not changed by a client
+- created using the server secret or private key
+
+So JWT is a signed statement like: “this user is valid until time X”.
+The server checks the signature before trusting the statement.
+
+Why we verify the signature
+
+If a user changes the payload manually, the signature will no longer match.
+The server rejects it.
+
+That is the key security property.
+
+JWT flow in a real app
+
+1. User logs in
+2. Server checks username/password
+3. Server creates JWT with claims like user id, expiration, role
+4. Server signs the JWT with its secret/private key
+5. Client stores the token
+6. Client sends it in `Authorization: Bearer <token>`
+7. Server reads token
+8. Server verifies signature
+9. Server checks expiration
+10. Server decodes claims
+11. Server stores identity into request extensions
+12. Handler uses the claims
+
+Example flow:
+
+```http
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+```
+
+Then middleware does roughly this:
+
+```rust
+let auth_header = request.headers().get(AUTHORIZATION);
+let token = extract_bearer_token(auth_header);
+let claims = decode_and_verify_jwt(token, &secret)?;
+request.extensions_mut().insert(AuthenticatedClient {
+    user_id: claims.sub,
+    email: claims.email,
+    role: claims.role,
+});
+```
+
+Then route uses this data.
+
+Important JWT idea: it is not encryption
+
+A JWT is not meant to hide data.
+Anyone can decode the payload if they know the token.
+
+It is meant to prove identity and state.
+
+The JWT payload is usually readable, but the signature prevents tampering.
+
+So do not put sensitive secrets inside a JWT payload unless you really need to.
+Only store what you want the server to trust.
+
+Common JWT claims
+
+- `sub`: subject, usually the user ID
+- `exp`: expiration time
+- `iat`: issued at
+- `iss`: issuer
+- `aud`: audience
+- `role`: user role
+- `scope`: permission list
+
+These claims are useful because the server can trust them after verification.
+
+How a real middleware usually works
+
+```rust
+async fn auth_middleware(mut request: Request, next: Next) -> Result<Response, Response> {
+    let token = get_bearer_token(request.headers());
+    let token = match token {
+        Some(t) => t,
+        None => return Err(unauthorized_response()),
+    };
+
+    let claims = match verify_jwt(&token, &config.jwt_secret) {
+        Ok(c) => c,
+        Err(_) => return Err(unauthorized_response()),
+    };
+
+    request.extensions_mut().insert(AuthenticatedClient {
+        user_id: claims.sub,
+        email: claims.email,
+        role: claims.role,
+    });
+
+    Ok(next.run(request).await)
+}
+```
+
+This is the same conceptual pattern as your API key guard.
+The difference is the JWT contains signed claims instead of a shared static secret.
+
+Why use a struct instead of raw claims
+
+You could put raw claims directly into extensions, but a dedicated struct is better because:
+- it gives a clean type
+- it hides the raw JWT details
+- it can enforce valid fields
+- it is easier to pass around safely
+
+This is a good rule in software design:
+- parse the token once
+- decide trust once
+- convert it to a small domain object
+- use that object everywhere else
+
+Remember this pattern:
+- validate at the boundary
+- convert to a trusted internal model
+- keep the rest of the app simple
+
+Tips to remember when coding JWT auth
+
+1. Never trust a token before verification.
+   Always check the signature and expiration.
+
+2. Validate the algorithm.
+   Do not allow arbitrary algorithms like `none`.
+
+3. Check expiration.
+   Reject expired tokens immediately.
+
+4. Keep secrets out of source code.
+   Store JWT secret or private key in environment variables or secret manager.
+
+5. Use a clear claim model.
+   Make your claims small and predictable.
+
+6. Keep the token lifetime short.
+   Access tokens should expire quickly; use refresh tokens if needed.
+
+7. Rotate keys carefully.
+   If you rotate signing keys, support a key window to avoid breaking active sessions.
+
+8. Never log full JWT tokens.
+   They are credentials. Logging them is dangerous.
+
+9. Use strong signing algorithms.
+   HS256 or RS256 are common, but use the one that matches your architecture.
+
+10. Separate auth from business logic.
+   Middleware should validate identity; handler should do the business task.
+
+11. Use request extensions for trusted data.
+   This is the cleanest Axum pattern for downstream access.
+
+12. Return clear errors.
+   Missing token, expired token, bad signature, and wrong audience should each have a clean response.
+
+13. If you use JWT for users, consider scopes/roles.
+   Not every user should be allowed to do everything.
+
+14. Do not store private or highly sensitive information in JWT unless you really need it.
+   JWT is not a database.
+
+15. Keep the middleware focused.
+   It should do one thing well: verify identity and pass a trusted identity object forward.
+
+The simple mental model
+
+Use this short rule in your head:
+- JWT says: “I am a valid identity, here are my claims.”
+- Server says: “I will trust it only if I can verify the signature and expiry.”
+- AuthenticatedClient says: “Then this request is from user X, and here are the trusted details.”
+
+This is the design pattern to build in your job when you add auth to a service.
+
+Good security design in practice
+
+A common and solid pattern is:
+- protect public endpoints like health and docs
+- protect private endpoints like chat or admin actions
+- validate auth once in middleware
+- keep a small trusted structure in request extensions
+- let the handler focus on business logic
+
+That is exactly why we build `AuthenticatedClient`.
+It transforms a raw token into a clean internal identity object that the rest of the application can trust.
+
+This is a good design to keep in mind for future projects:
+- middleware = policy and validation
+- app state = config and dependencies
+- request extension = trusted runtime context
+- handler = business behavior
+
+That separation makes the system easier to test and easier to maintain.
+
+Important correction: do not store the raw credential in request extensions.
+The credential is the secret itself; the authenticated identity is a separate concept.
+
+Wrong:
+
+```rust
+request.extensions_mut().insert(AuthenticatedClient {
+    client_id: provided_key,
+});
+```
+
+This stores the raw secret in the request context.
+That is a bad pattern because it makes the secret live inside the request object and can accidentally leak it to handlers or logs.
+
+Better:
+
+```rust
+request.extensions_mut().insert(AuthenticatedClient {
+    client_id: "default-client".to_string(),
+});
+```
+
+Why this is better:
+- the request context holds identity, not the secret
+- the secret stays in config or a password store
+- later, when you support multiple API keys, the system can map a key to a client ID in the database or a lookup table
+- it keeps the separation of concerns clean
+
+In other words:
+- credential = secret/token used to authenticate
+- identity = the user or client we trust after authentication
+
+These are not the same thing.
+
+Testing correction
+
+The valid-key test should not be a weak "not unauthorized" check.
+A 400, 500, or 502 would also pass that assertion, which is too loose.
+
+Because the upstream URL intentionally points to port 1, a valid request should pass authentication and then fail at the upstream call path with the upstream failure status.
+
+So the valid test should assert the real downstream outcome, not just any non-401 response.
+
+For the current implementation, this is the correct test shape:
+
+```rust
+assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+```
+
+This tells us the request passed authentication and failed when reaching the unavailable Ollama upstream.
+
+If your upstream mapping changes later, keep the exact expected status aligned with that mapping, but do not weaken it to "anything except 401".
+
+The invalid and missing-key tests should continue to assert 401 because those are auth failures and should never reach Ollama.
+
+Summary:
+- secret stays in config
+- request extensions hold trusted identity only
+- valid request should fail at the upstream boundary only when auth succeeded
+- invalid or missing keys must return 401

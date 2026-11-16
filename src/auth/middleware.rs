@@ -1,17 +1,14 @@
 use axum::{
-    
     extract::{Request, State},
-    http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
-use serde_json::json;
 use uuid::Uuid;
 
-
 use crate::{
-    auth::api_key::{extract_api_key, validate_api_key}, config::settings, errors::app_error::{AppError, AppErrorKind}, services::ollama::AppState,
+    auth::api_key::{extract_api_key, validate_api_key},
+    errors::app_error::{AppError, AppErrorKind},
+    services::ollama::AppState,
 };
 
 
@@ -71,7 +68,7 @@ mod test {
         http::{Request, StatusCode}
     };
     use tower::ServiceExt;
-    use super::*;
+
     use crate::{config::AppSettings, services::ollama::create_app};
 
     #[tokio::test]

@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod errors;
 mod models;
+mod rate_limit;
 mod services;
 
 use crate::config::{get_optional_env, load_env, AppSettings};

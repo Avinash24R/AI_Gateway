@@ -3,6 +3,7 @@
 STARTUP.md
 auth.doc
 rateLimiting.doc
+redis_ttl.doc
 
 .vscode/
 .DS_Store/

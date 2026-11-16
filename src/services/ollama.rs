@@ -14,8 +14,17 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::middleware::auth_middleware, config::AppSettings, db::repository::{ChatRepository, NewChatRequest}, errors::app_error::{AppError, AppErrorKind, map_json_rejection}, models::chat::{
-        ChatChoice, ChatCompletionRequest, ChatMessageRequest, ChatMessageResponse, ChatResponse, ChatRole, OllamaChatRequest, OllamaChatResponse, Usage,
+    auth::middleware::auth_middleware,
+    config::AppSettings,
+    db::repository::{ChatRepository, NewChatRequest},
+    errors::app_error::{AppError, AppErrorKind, map_json_rejection},
+    models::chat::{
+        ChatChoice, ChatCompletionRequest, ChatMessageRequest, ChatMessageResponse, ChatResponse,
+        ChatRole, OllamaChatRequest, OllamaChatResponse, Usage,
+    },
+    rate_limit::{
+        middleware::rate_limit_middleware,
+        redis::{RateLimitConfig, RateLimiter},
     },
 };
 
@@ -25,6 +34,7 @@ pub struct AppState {
     pub base_url: String,
     pub db: PgPool,
     pub settings: AppSettings,
+    pub rate_limiter: Option<RateLimiter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,19 +55,42 @@ impl RetryOutcome {
 }
 
 impl AppState {
-    pub fn new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Self {
+    pub fn try_new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Result<Self, String> {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
 
-        Self {
+        let enabled = std::env::var("RATE_LIMIT_ENABLED")
+            .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
+            .unwrap_or(false);
+
+        let rate_limiter = if !enabled {
+            None
+        } else {
+            let redis_url = std::env::var("REDIS_URL")
+                .map_err(|_| "RATE_LIMIT_ENABLED is true but REDIS_URL is missing".to_string())?;
+
+            Some(RateLimiter::new(
+                redis::Client::open(redis_url.clone())
+                    .map_err(|err| format!("invalid REDIS_URL '{redis_url}': {err}"))?,
+                RateLimitConfig::new(true, 60, 1.0, 1),
+            ))
+        };
+
+        Ok(Self {
             client,
             base_url: base_url.into(),
             db,
             settings,
-        }
+            rate_limiter,
+        })
+    }
+
+    pub fn new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Self {
+        Self::try_new(base_url, db, settings)
+            .expect("failed to initialize application state")
     }
 }
 
@@ -285,17 +318,24 @@ async fn request_id_middleware(mut req: Request, next: Next) -> Response {
 
 pub fn create_app(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Router {
     let state = AppState::new(base_url, db, settings);
+    create_app_with_state(state)
+}
 
+pub fn create_app_with_state(state: AppState) -> Router {
     Router::new()
-        .route("/health", get(health))
         .route(
             "/v1/chat/completions",
             post(chat_completions)
-            .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth_middleware,
-        )),
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    rate_limit_middleware,
+                ))
+                .route_layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    auth_middleware,
+                )),
         )
+        .route("/health", get(health))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
