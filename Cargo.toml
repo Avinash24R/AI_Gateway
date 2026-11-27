@@ -29,3 +29,4 @@ dotenvy = "0.15"
 subtle = "2.6"
 chrono = { version = "0.4.41", features = ["serde"] }
 redis = { version = "0.27", features = ["aio", "tokio-comp"] }
+sha2 = "0.10"

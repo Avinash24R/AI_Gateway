@@ -169,7 +169,7 @@ mod tests {
             .expect("Redis must be running for this integration test");
 
         let _: () = redis::cmd("DEL")
-            .arg("rate_limit:user-1")
+            .arg("rate_limit:default-client")
             .query_async(&mut conn)
             .await
             .unwrap();

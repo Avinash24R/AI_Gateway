@@ -323,4 +323,45 @@ mod tests {
         assert!(row.created_at <= now + chrono::Duration::seconds(5));
         assert!(row.created_at >= now - chrono::Duration::seconds(5));
     }
+
+    #[tokio::test]
+    async fn cache_hit_persists_request_history() {
+        let pool = test_pool().await;
+
+        let repository = ChatRepository::new(pool.clone());
+        let request = NewChatRequest {
+            request_id: uuid::Uuid::new_v4(),
+            completion_id: Some("chatcmpl-cache-hit".to_string()),
+            model: "llama3.2".to_string(),
+            status: "cache_hit".to_string(),
+            prompt_tokens: Some(12),
+            completion_tokens: Some(8),
+            total_tokens: Some(20),
+            latency_ms: 2,
+            error_code: Some("cache_hit".to_string()),
+        };
+
+        repository
+            .save_request(request.clone())
+            .await
+            .expect("failed to save cache hit");
+
+        let row = sqlx::query_as::<_, ChatRequestRow>(
+            r#"
+            SELECT id, request_id, completion_id, model, status,
+                   prompt_tokens, completion_tokens, total_tokens,
+                   latency_ms, error_code, created_at
+            FROM chat_requests
+            WHERE request_id = $1
+            "#,
+        )
+        .bind(request.request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("failed to fetch cache hit");
+
+        assert_eq!(row.status, "cache_hit");
+        assert_eq!(row.error_code.as_deref(), Some("cache_hit"));
+        assert_eq!(row.total_tokens, Some(20));
+    }
 }
