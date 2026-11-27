@@ -50,7 +50,49 @@ services:
       timeout: 5s
       retries: 10
 
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: rust_ai_gateway
+    restart: unless-stopped
+
+    ports:
+      - "3421:3421"
+
+    environment:
+      DATABASE_URL: postgres://rust_ai:rust_ai_password@postgres:5432/rust_ai
+      REDIS_URL: redis://redis:6379/0
+      OLLAMA_BASE_URL: http://ollama:11434
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-replace-with-a-long-random-secret}
+      RATE_LIMIT_ENABLED: "true"
+      CACHE_ENABLED: "true"
+      CACHE_TTL_SECONDS: "60"
+      PENDING_LOCK_TTL_SECONDS: "180"
+      RUST_LOG: info
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+    networks:
+      - default
+      - ai_agent_default
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3421/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
   postgres_test_data:
   redis_data:
+
+networks:
+  ai_agent_default:
+    external: true

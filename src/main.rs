@@ -37,7 +37,8 @@ async fn main() {
         .expect("failed to apply migrations");
 
     let settings = AppSettings::from_env();
-    let app = services::ollama::create_app("http://localhost:11434", pool, settings);
+    let ollama_base_url = get_optional_env("OLLAMA_BASE_URL", "http://localhost:11434");
+    let app = services::ollama::create_app(ollama_base_url, pool, settings);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3421")
         .await
         .expect("failed to bind to port 3421");

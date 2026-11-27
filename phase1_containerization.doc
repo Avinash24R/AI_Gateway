@@ -1,0 +1,55 @@
+Phase 1 — Containerize the Rust Gateway
+
+Goal
+
+Package the Rust API as a small, reproducible Docker image and run it as a Compose service.
+
+What we are implementing
+
+1. A multi-stage Dockerfile:
+   - Builder stage uses the Rust Debian image.
+   - Builder compiles the release binary.
+   - Runtime stage uses Debian slim.
+   - Runtime contains only the binary and required OS libraries.
+
+2. The release binary name must match Cargo.toml:
+   - Package name: Rust_AI
+   - Binary name: Rust_AI
+   - Runtime copy target: /usr/local/bin/rust_ai_gateway
+
+3. A .dockerignore that excludes:
+   - target/
+   - .git/
+   - .env and environment-specific secret files
+   - project files that are not required for the image build
+
+4. A gateway Docker Compose service:
+   - Builds from the root Dockerfile.
+   - Publishes port 3421.
+   - Uses container hostnames instead of localhost.
+   - Waits for PostgreSQL and Redis health checks.
+   - Joins both the Compose network and the external Ollama network.
+
+Required container URLs
+
+DATABASE_URL=postgres://rust_ai:rust_ai_password@postgres:5432/rust_ai
+REDIS_URL=redis://redis:6379/0
+OLLAMA_BASE_URL=http://ollama:11434
+
+Do not place real production credentials directly in tracked Compose files.
+Use .env.example for names/default development values and a local .env or secrets mechanism for real credentials.
+
+Build and run
+
+docker compose config
+docker compose up -d --build gateway
+docker compose ps
+docker compose logs -f gateway
+
+Success criteria
+
+- The gateway image builds successfully.
+- rust_ai_gateway starts in the container.
+- docker compose ps shows rust_ai_gateway as healthy.
+- http://localhost:3421/health returns task is alive.
+- The gateway can reach PostgreSQL, Redis, and Ollama.

@@ -1,0 +1,78 @@
+Phase 2 — Local Dependency Containers and Service Networking
+
+Goal
+
+Run PostgreSQL, Redis, and Ollama as separate containers and let the gateway reach them through Docker DNS and service names.
+
+What we are implementing
+
+PostgreSQL
+
+- Development database service: postgres
+- Internal Compose port: 5432
+- Host port: 5433
+- Container service URL:
+  postgres://rust_ai:rust_ai_password@postgres:5432/rust_ai
+- Health check uses pg_isready.
+- Gateway startup waits for PostgreSQL to become healthy.
+
+Redis
+
+- Service name: redis
+- Internal port: 6379
+- Host port: 6379
+- Container URL:
+  redis://redis:6379/0
+- Health check uses redis-cli ping.
+- Redis stores rate-limit buckets and response-cache entries.
+
+Ollama
+
+- Ollama may run in a separate Compose project.
+- It is reachable through an external Docker network.
+- The gateway joins ai_agent_default.
+- Container URL:
+  http://ollama:11434
+- If Ollama is renamed or externalized differently, update OLLAMA_BASE_URL.
+
+Gateway environment variables
+
+DATABASE_URL
+REDIS_URL
+OLLAMA_BASE_URL
+GATEWAY_API_KEY
+RATE_LIMIT_ENABLED
+CACHE_ENABLED
+CACHE_TTL_SECONDS
+PENDING_LOCK_TTL_SECONDS
+RUST_LOG
+
+Networking rule
+
+A container must not use hostnames such as localhost or 127.0.0.1 for another container.
+Inside the gateway container:
+- postgres resolves PostgreSQL
+- redis resolves Redis
+- ollama resolves Ollama
+
+Verification commands
+
+docker compose ps
+
+docker exec rust_ai_gateway getent hosts postgres redis ollama
+
+docker exec rust_ai_gateway curl -fsS http://ollama:11434/api/tags
+
+docker exec rust_ai_redis redis-cli ping
+
+docker exec rust_ai_postgres psql -U rust_ai -d rust_ai \
+  -c "SELECT 1;"
+
+Success criteria
+
+- All dependency containers are healthy.
+- The gateway can resolve every dependency hostname.
+- PostgreSQL accepts the gateway migration and query connection.
+- Redis returns PONG.
+- Ollama exposes its model API.
+- An authenticated chat request completes through Ollama and is persisted to PostgreSQL.
