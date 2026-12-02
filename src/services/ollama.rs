@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Extension, Request, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -10,24 +10,30 @@ use axum::{
 };
 use rand::Rng;
 use reqwest::Client;
-use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::middleware::{auth_middleware, AuthenticatedClient},
-    cache::{build_cache_key, RedisCache},
-    config::AppSettings,
-    db::repository::{ChatRepository, NewChatRequest},
-    errors::app_error::{AppError, AppErrorKind, map_json_rejection},
+    auth::middleware::{admin_middleware, auth_middleware, AuthenticatedClient},
+    batch,
+    budget::TokenBudget,
+    cache::{RedisCache, SemanticCache},
+    config::{env_bool, env_parse, get_optional_env, AppSettings},
+    cost::{Price, PricingTable},
+    errors::app_error::{map_json_rejection, AppError, AppErrorKind},
     models::chat::{
-        ChatChoice, ChatCompletionRequest, ChatMessageRequest, ChatMessageResponse, ChatResponse,
-        ChatRole, OllamaChatRequest, OllamaChatResponse, Usage,
+        ChatCompletionRequest, ChatResponse, OllamaChatRequest, OllamaChatResponse,
     },
     rate_limit::{
         middleware::rate_limit_middleware,
         redis::{RateLimitConfig, RateLimiter},
     },
+    router::ModelRouter,
+    services::{
+        completion::{run_completion, CompletionOutcome, Origin},
+        embeddings::Embedder,
+    },
+    usage,
 };
 
 #[derive(Clone)]
@@ -38,17 +44,23 @@ pub struct AppState {
     pub settings: AppSettings,
     pub rate_limiter: Option<RateLimiter>,
     pub cache: Option<RedisCache>,
+    pub router: ModelRouter,
+    pub pricing: PricingTable,
+    pub semantic: Option<SemanticCache>,
+    pub embedder: Option<Embedder>,
+    pub budget: Option<TokenBudget>,
+    pub batch_workers: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RetryOutcome {
+pub(crate) enum RetryOutcome {
     RetryableConnectionFailure,
     UpstreamTimeout,
     Permanent(AppErrorKind),
 }
 
 impl RetryOutcome {
-    fn app_error_kind(&self) -> AppErrorKind {
+    pub(crate) fn app_error_kind(&self) -> AppErrorKind {
         match self {
             Self::RetryableConnectionFailure => AppErrorKind::RetryableConnectionFailure,
             Self::UpstreamTimeout => AppErrorKind::UpstreamTimeout,
@@ -57,72 +69,138 @@ impl RetryOutcome {
     }
 }
 
+fn redis_client_for(feature: &str) -> Result<redis::Client, String> {
+    let redis_url = std::env::var("REDIS_URL")
+        .map_err(|_| format!("{feature} is enabled but REDIS_URL is missing"))?;
+    redis::Client::open(redis_url.clone())
+        .map_err(|err| format!("invalid REDIS_URL '{redis_url}': {err}"))
+}
+
+fn build_rate_limiter() -> Result<Option<RateLimiter>, String> {
+    if !env_bool("RATE_LIMIT_ENABLED", false) {
+        return Ok(None);
+    }
+
+    let capacity: u64 = env_parse("RATE_LIMIT_CAPACITY", 60)?;
+    let refill: f64 = env_parse("RATE_LIMIT_REFILL_PER_SECOND", 1.0)?;
+    if capacity == 0 {
+        return Err("RATE_LIMIT_CAPACITY must be greater than zero".to_string());
+    }
+    if !refill.is_finite() || refill <= 0.0 {
+        return Err("RATE_LIMIT_REFILL_PER_SECOND must be greater than zero".to_string());
+    }
+
+    Ok(Some(RateLimiter::new(
+        redis_client_for("RATE_LIMIT_ENABLED")?,
+        RateLimitConfig::new(true, capacity, refill, 1),
+    )))
+}
+
+fn build_cache() -> Result<Option<RedisCache>, String> {
+    if !env_bool("CACHE_ENABLED", false) {
+        return Ok(None);
+    }
+
+    let ttl_seconds: u64 = env_parse("CACHE_TTL_SECONDS", 60)?;
+    if ttl_seconds == 0 {
+        return Err("CACHE_TTL_SECONDS must be greater than zero".to_string());
+    }
+    let pending_ttl: u64 = env_parse("PENDING_LOCK_TTL_SECONDS", 180)?;
+    if pending_ttl == 0 {
+        return Err("PENDING_LOCK_TTL_SECONDS must be greater than zero".to_string());
+    }
+
+    Ok(Some(RedisCache::new_with_pending_ttl(
+        redis_client_for("CACHE_ENABLED")?,
+        ttl_seconds,
+        pending_ttl,
+    )))
+}
+
+fn build_router_and_pricing() -> Result<(ModelRouter, PricingTable), String> {
+    let small = get_optional_env("ROUTER_SMALL_MODEL", "llama3.2:1b");
+    let large = get_optional_env("ROUTER_LARGE_MODEL", "llama3.2:3b");
+    let threshold: u32 = env_parse("ROUTER_LARGE_THRESHOLD", 3)?;
+    let baseline = get_optional_env("BASELINE_MODEL", &large);
+
+    // Illustrative defaults (USD per 1M tokens); override with MODEL_PRICING.
+    let mut prices = std::collections::HashMap::new();
+    prices.insert(
+        small.clone(),
+        Price {
+            input_per_million: 0.05,
+            output_per_million: 0.15,
+        },
+    );
+    prices.insert(
+        large.clone(),
+        Price {
+            input_per_million: 0.30,
+            output_per_million: 0.90,
+        },
+    );
+    if let Ok(spec) = std::env::var("MODEL_PRICING") {
+        prices.extend(PricingTable::parse_spec(&spec)?);
+    }
+
+    Ok((
+        ModelRouter::new(small, large, threshold),
+        PricingTable::new(prices, baseline),
+    ))
+}
+
+fn build_semantic(base_url: &str) -> Result<(Option<SemanticCache>, Option<Embedder>), String> {
+    if !env_bool("SEMANTIC_CACHE_ENABLED", false) {
+        return Ok((None, None));
+    }
+
+    let cache = SemanticCache::new(
+        redis_client_for("SEMANTIC_CACHE_ENABLED")?,
+        env_parse("SEMANTIC_CACHE_THRESHOLD", 0.92)?,
+        env_parse("SEMANTIC_CACHE_TTL_SECONDS", 3600)?,
+        env_parse("SEMANTIC_CACHE_MAX_ENTRIES", 200)?,
+    )?;
+    let embedder = Embedder::new(base_url, get_optional_env("EMBEDDING_MODEL", "all-minilm"));
+
+    Ok((Some(cache), Some(embedder)))
+}
+
+fn build_budget() -> Result<Option<TokenBudget>, String> {
+    let daily_limit: u64 = env_parse("DAILY_TOKEN_BUDGET", 0)?;
+    if daily_limit == 0 {
+        return Ok(None);
+    }
+    Ok(Some(TokenBudget::new(
+        redis_client_for("DAILY_TOKEN_BUDGET")?,
+        daily_limit,
+    )))
+}
+
 impl AppState {
     pub fn try_new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Result<Self, String> {
+        let base_url = base_url.into();
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs(60))
             .build()
             .expect("failed to build reqwest client");
 
-        let enabled = std::env::var("RATE_LIMIT_ENABLED")
-            .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-            .unwrap_or(false);
-
-        let rate_limiter = if !enabled {
-            None
-        } else {
-            let redis_url = std::env::var("REDIS_URL")
-                .map_err(|_| "RATE_LIMIT_ENABLED is true but REDIS_URL is missing".to_string())?;
-
-            Some(RateLimiter::new(
-                redis::Client::open(redis_url.clone())
-                    .map_err(|err| format!("invalid REDIS_URL '{redis_url}': {err}"))?,
-                RateLimitConfig::new(true, 60, 1.0, 1),
-            ))
-        };
-
-        let cache = if !std::env::var("CACHE_ENABLED")
-            .map(|value| value.eq_ignore_ascii_case("true") || value == "1")
-            .unwrap_or(false)
-        {
-            None
-        } else {
-            let redis_url = std::env::var("REDIS_URL")
-                .map_err(|_| "CACHE_ENABLED is true but REDIS_URL is missing".to_string())?;
-            let ttl_seconds = std::env::var("CACHE_TTL_SECONDS")
-                .unwrap_or_else(|_| "60".to_string())
-                .parse::<u64>()
-                .map_err(|_| "CACHE_TTL_SECONDS must be a positive integer".to_string())?;
-
-            if ttl_seconds == 0 {
-                return Err("CACHE_TTL_SECONDS must be greater than zero".to_string());
-            }
-
-            let pending_lock_ttl_seconds = std::env::var("PENDING_LOCK_TTL_SECONDS")
-                .unwrap_or_else(|_| "180".to_string())
-                .parse::<u64>()
-                .map_err(|_| "PENDING_LOCK_TTL_SECONDS must be a positive integer".to_string())?;
-
-            if pending_lock_ttl_seconds == 0 {
-                return Err("PENDING_LOCK_TTL_SECONDS must be greater than zero".to_string());
-            }
-
-            Some(RedisCache::new_with_pending_ttl(
-                redis::Client::open(redis_url.clone())
-                    .map_err(|err| format!("invalid REDIS_URL '{redis_url}': {err}"))?,
-                ttl_seconds,
-                pending_lock_ttl_seconds,
-            ))
-        };
+        let (router, pricing) = build_router_and_pricing()?;
+        let (semantic, embedder) = build_semantic(&base_url)?;
 
         Ok(Self {
             client,
-            base_url: base_url.into(),
+            base_url,
             db,
             settings,
-            rate_limiter,
-            cache,
+            rate_limiter: build_rate_limiter()?,
+            cache: build_cache()?,
+            router,
+            pricing,
+            semantic,
+            embedder,
+            budget: build_budget()?,
+            batch_workers: env_parse("BATCH_WORKERS", 1)?,
         })
     }
 
@@ -219,7 +297,7 @@ async fn call_ollama_with_retry_at_deadline(
     }
 }
 
-async fn call_ollama_with_retry(
+pub(crate) async fn call_ollama_with_retry(
     state: &AppState,
     url: &str,
     request: &OllamaChatRequest<'_>,
@@ -232,11 +310,11 @@ async fn health() -> impl IntoResponse {
     (StatusCode::OK, "task is alive")
 }
 
-fn should_cache_response(stream: bool, upstream_succeeded: bool) -> bool {
+pub(crate) fn should_cache_response(stream: bool, upstream_succeeded: bool) -> bool {
     !stream && upstream_succeeded
 }
 
-fn fresh_cache_hit(mut cached: ChatResponse) -> ChatResponse {
+pub(crate) fn fresh_cache_hit(mut cached: ChatResponse) -> ChatResponse {
     cached.id = format!("chat.completion-{}", Uuid::new_v4());
     cached.created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -245,12 +323,33 @@ fn fresh_cache_hit(mut cached: ChatResponse) -> ChatResponse {
     cached
 }
 
+fn set_header(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(HeaderName::from_static(name), value);
+    }
+}
+
+fn with_gateway_headers(outcome: &CompletionOutcome) -> Response {
+    let mut response = (StatusCode::OK, Json(outcome.response.clone())).into_response();
+    let headers = response.headers_mut();
+    set_header(headers, "x-gateway-cache", outcome.served_by.header_value());
+    set_header(headers, "x-gateway-model", &outcome.response.model);
+    set_header(headers, "x-gateway-route", outcome.route);
+    set_header(headers, "x-gateway-route-reason", &outcome.route_reason);
+    set_header(headers, "x-gateway-cost-usd", &format!("{:.6}", outcome.cost_usd));
+    set_header(headers, "x-gateway-saved-usd", &format!("{:.6}", outcome.saved_usd()));
+    if let Some(similarity) = outcome.similarity {
+        set_header(headers, "x-gateway-similarity", &format!("{similarity:.4}"));
+    }
+    response
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(request_id): Extension<String>,
     Extension(client): Extension<AuthenticatedClient>,
     req: Result<Json<ChatCompletionRequest>, JsonRejection>,
-) -> impl IntoResponse {
+) -> Response {
     let req = match req {
         Ok(Json(req)) => req,
         Err(rejection) => {
@@ -259,371 +358,28 @@ async fn chat_completions(
         }
     };
 
-    let request_uuid = match Uuid::parse_str(&request_id) {
-        Ok(uuid) => uuid,
-        Err(_) => Uuid::new_v4(),
-    };
-
-    let start = std::time::Instant::now();
-
-    match req.validate() {
-        Ok(()) => {
-            let cache_key = match build_cache_key(&client.client_id, &req) {
-                Ok(key) => key,
-                Err(_) => {
-                    return AppError {
-                        kind: AppErrorKind::InvalidJson,
-                        request_id,
-                    }
-                    .into_response();
-                }
-            };
-
-            let mut pending_lock_token: Option<String> = None;
-
-            if !req.stream {
-                if let Some(cache) = state.cache.clone() {
-                    match cache.get_json::<ChatResponse>(&cache_key).await {
-                        Ok(Some(mut cached)) => {
-                            cached.id = format!("chat.completion-{}", Uuid::new_v4());
-                            cached.created = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs();
-
-                            let cache_hit = NewChatRequest {
-                                request_id: request_uuid,
-                                completion_id: Some(cached.id.clone()),
-                                model: cached.model.clone(),
-                                status: "cache_hit".to_string(),
-                                prompt_tokens: Some(cached.usage.prompt_tokens as i32),
-                                completion_tokens: Some(cached.usage.completion_tokens as i32),
-                                total_tokens: Some(cached.usage.total_tokens as i32),
-                                latency_ms: start.elapsed().as_millis() as i64,
-                                error_code: Some("cache_hit".to_string()),
-                            };
-
-                            if let Err(err) = ChatRepository::new(state.db.clone())
-                                .save_request(cache_hit)
-                                .await
-                            {
-                                tracing::error!(
-                                    request_id = %request_id,
-                                    client_id = %client.client_id,
-                                    error = %err,
-                                    "Failed to persist cache-hit metadata"
-                                );
-                            }
-
-                            tracing::info!(
-                                request_id = %request_id,
-                                client_id = %client.client_id,
-                                model = %cached.model,
-                                result = "hit",
-                                "Cache lookup completed"
-                            );
-
-                            return (StatusCode::OK, Json(cached)).into_response();
-                        }
-                        Ok(None) => {
-                            tracing::info!(
-                                request_id = %request_id,
-                                client_id = %client.client_id,
-                                result = "miss",
-                                "Cache lookup completed"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                request_id = %request_id,
-                                client_id = %client.client_id,
-                                error = %err,
-                                result = "read_error",
-                                "Cache unavailable"
-                            );
-                        }
-                    }
-
-                    match cache.acquire_pending(&cache_key).await {
-                        Ok(Some(token)) => {
-                            pending_lock_token = Some(token);
-                            tracing::debug!(
-                                request_id = %request_id,
-                                client_id = %client.client_id,
-                                result = "lock_acquired",
-                                "Cache pending lock acquired"
-                            );
-                        }
-                        Ok(None) => {
-                            match cache
-                                .wait_for_json::<ChatResponse>(
-                                    &cache_key,
-                                    Duration::from_secs(30),
-                                )
-                                .await
-                            {
-                                Ok(Some(cached)) => {
-                                    let cached = fresh_cache_hit(cached);
-
-                                    let cache_hit = NewChatRequest {
-                                        request_id: request_uuid,
-                                        completion_id: Some(cached.id.clone()),
-                                        model: cached.model.clone(),
-                                        status: "cache_hit".to_string(),
-                                        prompt_tokens: Some(cached.usage.prompt_tokens as i32),
-                                        completion_tokens: Some(cached.usage.completion_tokens as i32),
-                                        total_tokens: Some(cached.usage.total_tokens as i32),
-                                        latency_ms: start.elapsed().as_millis() as i64,
-                                        error_code: Some("cache_hit".to_string()),
-                                    };
-
-                                    if let Err(err) = ChatRepository::new(state.db.clone())
-                                        .save_request(cache_hit)
-                                        .await
-                                    {
-                                        tracing::error!(
-                                            request_id = %request_id,
-                                            client_id = %client.client_id,
-                                            error = %err,
-                                            "Failed to persist cache-hit metadata"
-                                        );
-                                    }
-
-                                    tracing::info!(
-                                        request_id = %request_id,
-                                        client_id = %client.client_id,
-                                        model = %cached.model,
-                                        result = "hit",
-                                        "Cache lookup completed"
-                                    );
-
-                                    return (StatusCode::OK, Json(cached)).into_response();
-                                }
-                                Ok(None) => {
-                                    return (
-                                        StatusCode::SERVICE_UNAVAILABLE,
-                                        Json(json!({
-                                            "error": {
-                                                "code": "cache_processing_timeout",
-                                                "message": "The same request is still being processed. Please retry shortly.",
-                                                "request_id": request_id,
-                                            }
-                                        })),
-                                    )
-                                        .into_response();
-                                }
-                                Err(err) => {
-                                    tracing::error!(
-                                        request_id = %request_id,
-                                        client_id = %client.client_id,
-                                        error = %err,
-                                        "Cache wait failed"
-                                    );
-                                }
-                            }
-                        }
-                        Err(err) => {
-                            tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock failed");
-                        }
-                    }
-                }
-            }
-
-            let url = format!("{}/api/chat", state.base_url);
-            let completion_id = format!("chat.completion-{}", Uuid::new_v4());
-            let upstream_req = OllamaChatRequest {
-                model: &req.model,
-                messages: &req.messages,
-                stream: false,
-            };
-
-            tracing::info!(
-                request_id = %request_id,
-                client_id = %client.client_id,
-                model = %req.model,
-                "Starting Ollama inference"
-            );
-
-            let upstream_start = std::time::Instant::now();
-
-            match call_ollama_with_retry(&state, &url, &upstream_req).await {
-                Ok(upstream_response) => {
-                    let prompt_tokens = upstream_response.prompt_eval_count.unwrap_or(0);
-                    let completion_tokens = upstream_response.eval_count.unwrap_or(0);
-                    let total_tokens = prompt_tokens + completion_tokens;
-                    let body = ChatResponse {
-                        id: completion_id.clone(),
-                        object: "chat.completion".to_string(),
-                        created: std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_secs(),
-                        model: upstream_response.model.clone(),
-                        choices: vec![ChatChoice {
-                            index: 0,
-                            message: ChatMessageResponse {
-                                role: upstream_response.message.role.clone(),
-                                content: upstream_response.message.content.clone(),
-                            },
-                            finish_reason: "stop".to_string(),
-                        }],
-                        usage: Usage {
-                            prompt_tokens,
-                            completion_tokens,
-                            total_tokens,
-                        },
-                    };
-
-                    if should_cache_response(req.stream, true) {
-                        if let Some(cache) = state.cache.clone() {
-                            if let Err(err) = cache.set_json(&cache_key, &body).await {
-                                tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache write failed");
-                            }
-                            if let Some(token) = pending_lock_token.as_deref() {
-                                if let Err(err) = cache.release_pending(&cache_key, token).await {
-                                    tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock release failed");
-                                }
-                            }
-                        }
-                    }
-
-                    let metadata = NewChatRequest {
-                        request_id: request_uuid,
-                        completion_id: Some(completion_id),
-                        model: req.model.clone(),
-                        status: "success".to_string(),
-                        prompt_tokens: Some(prompt_tokens as i32),
-                        completion_tokens: Some(completion_tokens as i32),
-                        total_tokens: Some(total_tokens as i32),
-                        latency_ms: start.elapsed().as_millis() as i64,
-                        error_code: None,
-                    };
-
-                    match ChatRepository::new(state.db.clone()).save_request(metadata).await {
-                        Ok(()) => tracing::info!(
-                            request_id = %request_id,
-                            client_id = %client.client_id,
-                            status = "success",
-                            "PostgreSQL request metadata saved"
-                        ),
-                        Err(err) => tracing::error!(
-                            request_id = %request_id,
-                            client_id = %client.client_id,
-                            error = %err,
-                            status = "persistence_error",
-                            "Failed to persist success request metadata"
-                        ),
-                    }
-
-                    tracing::info!(
-                        request_id = %request_id,
-                        client_id = %client.client_id,
-                        model = %upstream_response.model,
-                        latency_ms = upstream_start.elapsed().as_millis() as u64,
-                        result = "success",
-                        "Ollama inference completed"
-                    );
-
-                    return (StatusCode::OK, Json(body)).into_response();
-                }
-                Err(outcome) => {
-                    if !req.stream {
-                        if let Some(cache) = state.cache.clone() {
-                            if let Some(token) = pending_lock_token.as_deref() {
-                                if let Err(err) = cache.release_pending(&cache_key, token).await {
-                                    tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock release failed");
-                                }
-                            }
-                        }
-                    }
-
-                    let kind = outcome.app_error_kind();
-                    let error_code = match &outcome {
-                        RetryOutcome::RetryableConnectionFailure => Some("upstream_failure".to_string()),
-                        RetryOutcome::UpstreamTimeout => Some("upstream_timeout".to_string()),
-                        RetryOutcome::Permanent(kind) => Some(kind.public_code().to_string()),
-                    };
-
-                    let failed_request = NewChatRequest {
-                        request_id: request_uuid,
-                        completion_id: Some(completion_id.clone()),
-                        model: req.model.clone(),
-                        status: "failed".to_string(),
-                        prompt_tokens: None,
-                        completion_tokens: None,
-                        total_tokens: None,
-                        latency_ms: start.elapsed().as_millis() as i64,
-                        error_code,
-                    };
-
-                    if let Err(err) = ChatRepository::new(state.db.clone()).save_request(failed_request).await {
-                        tracing::error!(
-                            request_id = %request_id,
-                            client_id = %client.client_id,
-                            error = %err,
-                            status = "persistence_error",
-                            "Failed to persist failed request metadata"
-                        );
-                    }
-
-                    tracing::error!(
-                        request_id = %request_id,
-                        client_id = %client.client_id,
-                        model = %req.model,
-                        error = ?outcome,
-                        latency_ms = upstream_start.elapsed().as_millis() as u64,
-                        result = "failure",
-                        "Ollama inference failed"
-                    );
-
-                    return AppError { kind, request_id }.into_response();
-                }
-            }
-        }
-        Err(err) => AppError {
-            kind: AppErrorKind::InvalidRequest(err),
+    if let Err(message) = req.validate() {
+        return AppError {
+            kind: AppErrorKind::InvalidRequest(message),
             request_id,
         }
-        .into_response(),
+        .into_response();
+    }
+
+    let request_uuid = Uuid::parse_str(&request_id).unwrap_or_else(|_| Uuid::new_v4());
+
+    match run_completion(&state, &client.client_id, request_uuid, req, Origin::Interactive).await {
+        Ok(outcome) => with_gateway_headers(&outcome),
+        Err(kind) => AppError { kind, request_id }.into_response(),
     }
 }
 
 async fn request_id_middleware(mut req: Request, next: Next) -> Response {
-    use tracing::{Instrument, info_span};
-
-    let start = std::time::Instant::now();
     let request_id = Uuid::new_v4().to_string();
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-
     req.extensions_mut().insert(request_id.clone());
 
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        "HTTP request received"
-    );
-
-    let span = info_span!(
-        "http_request",
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-    );
-
-    let mut response = next.run(req).instrument(span).await;
+    let mut response = next.run(req).await;
     response.headers_mut().insert("x-request-id", request_id.parse().unwrap());
-
-    tracing::info!(
-        request_id = %request_id,
-        method = %method,
-        path = %path,
-        status = response.status().as_u16(),
-        latency_ms = start.elapsed().as_millis() as u64,
-        "HTTP request completed"
-    );
-
     response
 }
 
@@ -633,19 +389,31 @@ pub fn create_app(base_url: impl Into<String>, db: PgPool, settings: AppSettings
 }
 
 pub fn create_app_with_state(state: AppState) -> Router {
+    // Layers added last run first: auth, then rate limiting, then the handler.
+    let protected = Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/batches", post(batch::submit_batch))
+        .route("/v1/batches/{batch_id}", get(batch::get_batch))
+        .route("/v1/usage", get(usage::client_usage))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
+
+    let admin = Router::new()
+        .route("/v1/admin/usage", get(usage::admin_usage))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            admin_middleware,
+        ));
+
     Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(chat_completions)
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    rate_limit_middleware,
-                ))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    auth_middleware,
-                )),
-        )
+        .merge(protected)
+        .merge(admin)
         .route("/health", get(health))
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(middleware::from_fn(request_id_middleware))
@@ -655,6 +423,7 @@ pub fn create_app_with_state(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::chat::{ChatMessageRequest, ChatRole};
 
     #[test]
     fn upstream_failure_is_never_cacheable() {
@@ -681,6 +450,7 @@ mod tests {
                 content: "ping".to_string(),
             }],
             stream: false,
+            options: None,
         };
 
         let expired_deadline = tokio::time::Instant::now() - Duration::from_secs(1);

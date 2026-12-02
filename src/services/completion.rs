@@ -1,0 +1,431 @@
+//! The request pipeline shared by the interactive API and the batch worker.
+//!
+//! Order of work (cheapest first, so most traffic never reaches a model):
+//! 1. route the model (`auto` -> small/large)
+//! 2. exact cache  3. semantic cache  4. daily token budget
+//! 5. single-flight lock so identical concurrent requests share one call
+//! 6. upstream call (escalating small -> large if the small model is missing)
+//! 7. store in caches, record budget usage, persist metadata and cost
+
+use std::time::{Duration, Instant};
+
+use uuid::Uuid;
+
+use crate::{
+    budget::BudgetStatus,
+    cache::{build_cache_key, semantic},
+    db::repository::{ChatRepository, NewChatRequest},
+    errors::app_error::AppErrorKind,
+    models::chat::{
+        ChatChoice, ChatCompletionRequest, ChatMessageResponse, ChatResponse, OllamaChatRequest,
+        OllamaChatResponse, OllamaOptions, Usage,
+    },
+    router::RouteDecision,
+    services::ollama::{
+        call_ollama_with_retry, fresh_cache_hit, should_cache_response, AppState, RetryOutcome,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Interactive,
+    Batch,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::Batch => "batch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedBy {
+    ExactCache,
+    SemanticCache,
+    Upstream,
+}
+
+impl ServedBy {
+    pub fn header_value(self) -> &'static str {
+        match self {
+            Self::ExactCache => "exact",
+            Self::SemanticCache => "semantic",
+            Self::Upstream => "miss",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletionOutcome {
+    pub response: ChatResponse,
+    pub served_by: ServedBy,
+    pub route: &'static str,
+    pub route_reason: String,
+    pub cost_usd: f64,
+    pub baseline_cost_usd: f64,
+    pub similarity: Option<f32>,
+}
+
+impl CompletionOutcome {
+    pub fn saved_usd(&self) -> f64 {
+        (self.baseline_cost_usd - self.cost_usd).max(0.0)
+    }
+}
+
+/// Collects the fields every persisted row shares.
+struct Recorder<'a> {
+    state: &'a AppState,
+    client_id: &'a str,
+    request_id: Uuid,
+    requested_model: String,
+    origin: Origin,
+    start: Instant,
+}
+
+impl Recorder<'_> {
+    fn row(&self, status: &str, model: &str, route: &str) -> NewChatRequest {
+        NewChatRequest {
+            request_id: self.request_id,
+            model: model.to_string(),
+            status: status.to_string(),
+            latency_ms: self.start.elapsed().as_millis() as i64,
+            client_id: self.client_id.to_string(),
+            requested_model: Some(self.requested_model.clone()),
+            route: route.to_string(),
+            origin: self.origin.as_str().to_string(),
+            ..NewChatRequest::default()
+        }
+    }
+
+    async fn save(&self, row: NewChatRequest) {
+        if let Err(err) = ChatRepository::new(self.state.db.clone()).save_request(row).await {
+            eprintln!(
+                "failed to persist chat request metadata for request_id={}: {err}",
+                self.request_id
+            );
+        }
+    }
+
+    async fn failure(&self, model: &str, route: &str, completion_id: Option<String>, code: &str) {
+        let mut row = self.row("failed", model, route);
+        row.completion_id = completion_id;
+        row.error_code = Some(code.to_string());
+        self.save(row).await;
+    }
+
+    async fn cache_hit(
+        &self,
+        cached: ChatResponse,
+        layer: ServedBy,
+        decision: &RouteDecision,
+        similarity: Option<f32>,
+    ) -> CompletionOutcome {
+        let response = fresh_cache_hit(cached);
+        let usage = &response.usage;
+        let baseline = self
+            .state
+            .pricing
+            .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
+
+        let mut row = self.row("cache_hit", &response.model, decision.route);
+        row.completion_id = Some(response.id.clone());
+        row.prompt_tokens = Some(usage.prompt_tokens as i32);
+        row.completion_tokens = Some(usage.completion_tokens as i32);
+        row.total_tokens = Some(usage.total_tokens as i32);
+        row.cache_layer = Some(match layer {
+            ServedBy::SemanticCache => "semantic",
+            _ => "exact",
+        }
+        .to_string());
+        row.baseline_cost_usd = baseline;
+        self.save(row).await;
+
+        CompletionOutcome {
+            response,
+            served_by: layer,
+            route: decision.route,
+            route_reason: decision.reason.clone(),
+            cost_usd: 0.0,
+            baseline_cost_usd: baseline,
+            similarity,
+        }
+    }
+}
+
+async fn call_model(
+    state: &AppState,
+    url: &str,
+    request: &ChatCompletionRequest,
+    model: &str,
+) -> Result<OllamaChatResponse, RetryOutcome> {
+    let upstream_request = OllamaChatRequest {
+        model,
+        messages: &request.messages,
+        stream: false,
+        options: OllamaOptions::from_request(request),
+    };
+    call_ollama_with_retry(state, url, &upstream_request).await
+}
+
+fn build_response(upstream: &OllamaChatResponse, completion_id: &str) -> ChatResponse {
+    let prompt_tokens = upstream.prompt_eval_count.unwrap_or(0);
+    let completion_tokens = upstream.eval_count.unwrap_or(0);
+
+    ChatResponse {
+        id: completion_id.to_string(),
+        object: "chat.completion".to_string(),
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+        model: upstream.model.clone(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatMessageResponse {
+                role: upstream.message.role.clone(),
+                content: upstream.message.content.clone(),
+            },
+            finish_reason: match upstream.done_reason.as_deref() {
+                Some("length") => "length".to_string(),
+                _ => "stop".to_string(),
+            },
+        }],
+        usage: Usage {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        },
+    }
+}
+
+fn failure_code(outcome: &RetryOutcome) -> String {
+    match outcome {
+        RetryOutcome::RetryableConnectionFailure => "upstream_failure".to_string(),
+        RetryOutcome::UpstreamTimeout => "upstream_timeout".to_string(),
+        RetryOutcome::Permanent(kind) => kind.public_code().to_string(),
+    }
+}
+
+pub async fn run_completion(
+    state: &AppState,
+    client_id: &str,
+    request_id: Uuid,
+    req: ChatCompletionRequest,
+    origin: Origin,
+) -> Result<CompletionOutcome, AppErrorKind> {
+    // 1. Routing. From here on `req.model` is the *resolved* model, so cache
+    //    keys are shared between `auto` and explicit requests for that model.
+    let requested_model = req.model.clone();
+    let mut decision = state.router.route(&req);
+    let mut req = req;
+    req.model = decision.model.clone();
+
+    let rec = Recorder {
+        state,
+        client_id,
+        request_id,
+        requested_model,
+        origin,
+        start: Instant::now(),
+    };
+
+    let cache_key = build_cache_key(client_id, &req).map_err(|_| AppErrorKind::InvalidJson)?;
+    let cacheable = !req.stream;
+    let mut pending_token: Option<String> = None;
+    let mut embedding: Option<Vec<f32>> = None;
+    let mut guard = String::new();
+
+    // 2. Exact cache.
+    if cacheable {
+        if let Some(cache) = &state.cache {
+            match cache.get_json::<ChatResponse>(&cache_key).await {
+                Ok(Some(cached)) => {
+                    return Ok(rec.cache_hit(cached, ServedBy::ExactCache, &decision, None).await);
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("cache read failed for key={cache_key}: {err}"),
+            }
+        }
+    }
+
+    // 3. Semantic cache. Fails open: any embedding/Redis problem just means a miss.
+    let semantic_ctx = if cacheable && state.semantic.is_some() {
+        semantic::context_key(client_id, &req)
+    } else {
+        None
+    };
+
+    if let (Some(sem), Some(embedder), Some(ctx), Some(text)) = (
+        &state.semantic,
+        &state.embedder,
+        &semantic_ctx,
+        semantic::query_text(&req),
+    ) {
+        guard = semantic::guard_tokens(text);
+        match embedder.embed(text).await {
+            Ok(raw) => match semantic::normalize(raw) {
+                Some(vector) => {
+                    match sem.lookup(ctx, &vector, &guard).await {
+                        Ok(Some(hit)) => {
+                            return Ok(rec
+                                .cache_hit(
+                                    hit.response,
+                                    ServedBy::SemanticCache,
+                                    &decision,
+                                    Some(hit.similarity),
+                                )
+                                .await);
+                        }
+                        Ok(None) => {}
+                        Err(err) => eprintln!("semantic cache lookup failed: {err}"),
+                    }
+                    embedding = Some(vector);
+                }
+                None => eprintln!("embedding model returned an unusable vector"),
+            },
+            Err(err) => eprintln!("semantic cache skipped: {err}"),
+        }
+    }
+
+    // 4. Daily token budget (only requests that would reach a model count).
+    if let Some(budget) = &state.budget {
+        match budget.check(client_id).await {
+            Ok(BudgetStatus::Exhausted {
+                retry_after_seconds,
+                ..
+            }) => {
+                rec.failure(&decision.model, decision.route, None, "budget_exceeded")
+                    .await;
+                return Err(AppErrorKind::BudgetExceeded {
+                    retry_after_seconds,
+                });
+            }
+            Ok(BudgetStatus::Available { .. }) => {}
+            Err(err) => eprintln!("token budget check failed for client {client_id}: {err}"),
+        }
+    }
+
+    // 5. Single flight: identical in-flight requests wait for one upstream call.
+    if cacheable {
+        if let Some(cache) = &state.cache {
+            match cache.acquire_pending(&cache_key).await {
+                Ok(Some(token)) => pending_token = Some(token),
+                Ok(None) => {
+                    match cache
+                        .wait_for_json::<ChatResponse>(&cache_key, Duration::from_secs(30))
+                        .await
+                    {
+                        Ok(Some(cached)) => {
+                            return Ok(rec
+                                .cache_hit(cached, ServedBy::ExactCache, &decision, None)
+                                .await);
+                        }
+                        Ok(None) => return Err(AppErrorKind::CacheProcessingTimeout),
+                        Err(err) => eprintln!("cache wait failed for key={cache_key}: {err}"),
+                    }
+                }
+                Err(err) => eprintln!("cache pending lock failed for key={cache_key}: {err}"),
+            }
+        }
+    }
+
+    let release_lock = |token: Option<String>| {
+        let cache = state.cache.clone();
+        let cache_key = cache_key.clone();
+        async move {
+            if let (Some(cache), Some(token)) = (cache, token) {
+                if let Err(err) = cache.release_pending(&cache_key, &token).await {
+                    eprintln!("cache pending lock release failed for key={cache_key}: {err}");
+                }
+            }
+        }
+    };
+
+    // 6. Upstream call, escalating from the small model when it is unavailable.
+    let url = format!("{}/api/chat", state.base_url);
+    let completion_id = format!("chat.completion-{}", Uuid::new_v4());
+
+    let mut result = call_model(state, &url, &req, &decision.model).await;
+    if matches!(
+        result,
+        Err(RetryOutcome::Permanent(AppErrorKind::ModelUnavailable))
+    ) {
+        if let Some(escalated) = state.router.escalation_for(&decision) {
+            eprintln!(
+                "model {} unavailable, escalating to {}",
+                decision.model, escalated.model
+            );
+            decision = escalated;
+            result = call_model(state, &url, &req, &decision.model).await;
+        }
+    }
+
+    match result {
+        Ok(upstream) => {
+            let body = build_response(&upstream, &completion_id);
+            let usage = body.usage.clone();
+            let cost = state
+                .pricing
+                .cost_usd(&decision.model, usage.prompt_tokens, usage.completion_tokens);
+            let baseline = state
+                .pricing
+                .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
+
+            // 7. Store for next time.
+            if should_cache_response(req.stream, true) {
+                if let Some(cache) = &state.cache {
+                    if let Err(err) = cache.set_json(&cache_key, &body).await {
+                        eprintln!("cache write failed for key={cache_key}: {err}");
+                    }
+                }
+                if let (Some(sem), Some(ctx), Some(vector)) =
+                    (&state.semantic, &semantic_ctx, embedding.take())
+                {
+                    if let Err(err) = sem.store(ctx, vector, &guard, &body).await {
+                        eprintln!("semantic cache write failed: {err}");
+                    }
+                }
+            }
+            release_lock(pending_token.take()).await;
+
+            if let Some(budget) = &state.budget {
+                if let Err(err) = budget.record(client_id, usage.total_tokens as u64).await {
+                    eprintln!("token budget record failed for client {client_id}: {err}");
+                }
+            }
+
+            let mut row = rec.row("success", &decision.model, decision.route);
+            row.completion_id = Some(completion_id);
+            row.prompt_tokens = Some(usage.prompt_tokens as i32);
+            row.completion_tokens = Some(usage.completion_tokens as i32);
+            row.total_tokens = Some(usage.total_tokens as i32);
+            row.cost_usd = cost;
+            row.baseline_cost_usd = baseline;
+            rec.save(row).await;
+
+            Ok(CompletionOutcome {
+                response: body,
+                served_by: ServedBy::Upstream,
+                route: decision.route,
+                route_reason: decision.reason,
+                cost_usd: cost,
+                baseline_cost_usd: baseline,
+                similarity: None,
+            })
+        }
+        Err(outcome) => {
+            release_lock(pending_token.take()).await;
+            rec.failure(
+                &decision.model,
+                decision.route,
+                Some(completion_id),
+                &failure_code(&outcome),
+            )
+            .await;
+            Err(outcome.app_error_kind())
+        }
+    }
+}

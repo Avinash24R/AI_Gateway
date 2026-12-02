@@ -31,6 +31,27 @@ pub struct OllamaChatRequest<'a> {
     pub model: &'a str,
     pub messages: &'a [ChatMessageRequest],
     pub stream: bool,
+    /// Forwards `max_tokens` / `temperature`; without this the upstream
+    /// ignores the caller's output cap and spends tokens the caller refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<OllamaOptions>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+pub struct OllamaOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_predict: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl OllamaOptions {
+    pub fn from_request(request: &ChatCompletionRequest) -> Option<Self> {
+        (request.max_tokens.is_some() || request.temperature.is_some()).then(|| Self {
+            num_predict: request.max_tokens,
+            temperature: request.temperature,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +91,7 @@ pub struct OllamaChatResponse {
     pub done: bool,
     pub prompt_eval_count: Option<u32>,
     pub eval_count: Option<u32>,
+    pub done_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,6 +196,20 @@ mod tests {
         assert_eq!(json["object"], "chat.completion");
         assert_eq!(json["choices"][0]["message"]["content"], "Hello, how are you");
         assert_eq!(json["usage"]["total_tokens"], 15);
+    }
+
+    #[test]
+    fn ollama_options_forward_token_cap_and_temperature() {
+        let options = OllamaOptions::from_request(&valid_request()).unwrap();
+        assert_eq!(options.num_predict, Some(256));
+
+        let json = serde_json::to_value(&options).unwrap();
+        assert_eq!(json["num_predict"], 256);
+
+        let mut bare = valid_request();
+        bare.max_tokens = None;
+        bare.temperature = None;
+        assert!(OllamaOptions::from_request(&bare).is_none());
     }
 
     #[test]

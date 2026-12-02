@@ -12,6 +12,39 @@ pub struct NewChatRequest {
     pub total_tokens: Option<i32>,
     pub latency_ms: i64,
     pub error_code: Option<String>,
+    pub client_id: String,
+    /// What the caller asked for (e.g. "auto"); `model` is what actually served it.
+    pub requested_model: Option<String>,
+    pub route: String,
+    /// `exact` or `semantic` when a cache served the request.
+    pub cache_layer: Option<String>,
+    /// `interactive` or `batch`.
+    pub origin: String,
+    pub cost_usd: f64,
+    pub baseline_cost_usd: f64,
+}
+
+impl Default for NewChatRequest {
+    fn default() -> Self {
+        Self {
+            request_id: Uuid::nil(),
+            completion_id: None,
+            model: String::new(),
+            status: "success".to_string(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            latency_ms: 0,
+            error_code: None,
+            client_id: crate::config::DEFAULT_CLIENT_ID.to_string(),
+            requested_model: None,
+            route: "explicit".to_string(),
+            cache_layer: None,
+            origin: "interactive".to_string(),
+            cost_usd: 0.0,
+            baseline_cost_usd: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -51,9 +84,16 @@ impl ChatRepository {
                 completion_tokens,
                 total_tokens,
                 latency_ms,
-                error_code
+                error_code,
+                client_id,
+                requested_model,
+                route,
+                cache_layer,
+                origin,
+                cost_usd,
+                baseline_cost_usd
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
             "#,
         )
         .bind(request.request_id)
@@ -65,6 +105,13 @@ impl ChatRepository {
         .bind(request.total_tokens)
         .bind(request.latency_ms)
         .bind(request.error_code)
+        .bind(request.client_id)
+        .bind(request.requested_model)
+        .bind(request.route)
+        .bind(request.cache_layer)
+        .bind(request.origin)
+        .bind(request.cost_usd)
+        .bind(request.baseline_cost_usd)
         .execute(&self.pool)
         .await?;
 
@@ -112,6 +159,7 @@ mod tests {
             total_tokens: Some(20),
             latency_ms: 345,
             error_code: None,
+            ..Default::default()
         };
 
         repository.save_request(request.clone()).await.expect("failed to save request");
@@ -169,6 +217,7 @@ mod tests {
             total_tokens: None,
             latency_ms: 999,
             error_code: None,
+            ..Default::default()
         };
 
         repository
@@ -219,6 +268,7 @@ mod tests {
             total_tokens: Some(6),
             latency_ms: 100,
             error_code: None,
+            ..Default::default()
         };
 
         let err = repository
@@ -248,6 +298,7 @@ mod tests {
             total_tokens: Some(8),
             latency_ms: 123,
             error_code: None,
+            ..Default::default()
         };
 
         repository
@@ -282,6 +333,7 @@ mod tests {
             total_tokens: None,
             latency_ms: 512,
             error_code: Some("upstream_timeout".to_string()),
+            ..Default::default()
         };
 
         repository
@@ -339,6 +391,7 @@ mod tests {
             total_tokens: Some(20),
             latency_ms: 2,
             error_code: Some("cache_hit".to_string()),
+            ..Default::default()
         };
 
         repository

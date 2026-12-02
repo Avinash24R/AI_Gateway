@@ -65,7 +65,13 @@ services:
       DATABASE_URL: postgres://rust_ai:rust_ai_password@postgres:5432/rust_ai
       REDIS_URL: redis://redis:6379/0
       OLLAMA_BASE_URL: http://ollama:11434
-      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-replace-with-a-long-random-secret}
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-dev-only-key-change-me}
+      ALLOW_INSECURE_DEV_KEY: ${ALLOW_INSECURE_DEV_KEY:-true}
+      ROUTER_SMALL_MODEL: ${ROUTER_SMALL_MODEL:-llama3.2:1b}
+      ROUTER_LARGE_MODEL: ${ROUTER_LARGE_MODEL:-llama3.2:3b}
+      SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
+      DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-0}
+      BATCH_WORKERS: ${BATCH_WORKERS:-1}
       RATE_LIMIT_ENABLED: "true"
       CACHE_ENABLED: "true"
       CACHE_TTL_SECONDS: "60"

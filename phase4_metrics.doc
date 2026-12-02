@@ -1,0 +1,115 @@
+Phase 4 — Prometheus Metrics
+
+Goal
+
+Expose gateway operational metrics through a Prometheus-compatible /metrics endpoint.
+
+What we are implementing
+
+Add Prometheus metrics support to Rust:
+- metrics dependency
+- metrics-exporter-prometheus dependency
+- metrics recording at HTTP, cache, upstream, and database boundaries
+
+Alternatively, expose a small maintained metrics endpoint with prometheus text encoding.
+Prefer a mature metrics crate for production because it handles registry and concurrent updates.
+
+Metrics to collect
+
+HTTP gateway
+- gateway_requests_total{method,path,status}
+- gateway_request_duration_seconds{method,path}
+- gateway_requests_in_flight
+
+Authentication
+- gateway_auth_requests_total{result="success|missing|invalid"}
+
+Rate limiting
+- gateway_rate_limit_requests_total{result="allowed|rejected|redis_error"}
+
+Cache
+- gateway_cache_requests_total{result="hit|miss|read_error|write_error"}
+- gateway_cache_pending_wait_total
+- gateway_cache_lock_release_total{result="released|not_owner|error"}
+
+Ollama
+- gateway_upstream_requests_total{model,result="success|timeout|failure"}
+- gateway_upstream_duration_seconds{model}
+- gateway_upstream_retries_total{model}
+
+PostgreSQL
+- gateway_db_writes_total{status="success|failure|cache_hit"}
+
+Metric-label safety
+
+Do not use:
+- API keys
+- client prompts
+- full request paths containing IDs supplied by clients
+- request IDs
+- raw model strings supplied from untrusted input
+
+Use a fixed route template for HTTP labels:
+- /health
+- /v1/chat/completions
+
+Model labels should come from validated model names or be grouped with a bounded allowlist to prevent high cardinality.
+
+Prometheus endpoint
+
+Route:
+
+GET /metrics
+
+Recommended response:
+- Content-Type: text/plain or Prometheus text format
+- No authentication if metrics stay private; otherwise protect with an internal authorization/network policy
+- Scrape interval configured in Prometheus or Docker tooling
+
+Example expected output:
+
+# HELP gateway_requests_total Total HTTP requests.
+# TYPE gateway_requests_total counter
+gateway_requests_total{method="POST",path="/v1/chat/completions",status="200"} 12
+
+# HELP gateway_request_duration_seconds HTTP request latency.
+# TYPE gateway_request_duration_seconds histogram
+gateway_request_duration_seconds_bucket{method="POST",path="/v1/chat/completions",le="0.1"} 4
+
+Implementation boundaries
+
+1. Initialize the metrics recorder during application startup.
+2. Add an HTTP middleware that records method, route, status, and duration.
+3. Increment auth and rate-limit metrics in their existing middleware boundaries.
+4. Increment cache hit/miss/error metrics around Redis operations.
+5. Record upstream latency and result around Ollama calls.
+6. Record database persistence success/failure.
+7. Register GET /metrics in router construction.
+
+Testing
+
+- /metrics returns HTTP 200.
+- Metrics endpoint contains Prometheus HELP/TYPE lines.
+- Sending a health request increments a request counter.
+- Sending a chat request increments chat request and upstream counters.
+- A cache hit increments cache hit, not upstream success.
+- An upstream failure increments upstream failure and HTTP error metrics.
+- Redis unavailable increments cache or rate-limit Redis failure metrics.
+
+Inspection
+
+curl http://localhost:3421/metrics
+
+With Prometheus:
+- scrape http://gateway:3421/metrics
+- join metrics through Grafana or Prometheus queries
+- use increase(gateway_requests_total[5m]) for recent request volume
+- use histogram_quantile for latency percentiles
+
+Success criteria
+
+- /metrics is accessible and Prometheus-compatible.
+- Request count, error count, and latency exist.
+- Cache, auth, rate limit, Ollama, and database activity are observable.
+- Labels are bounded and no secrets or prompts are exposed.
+- Metrics tests verify increment behavior and endpoint output.

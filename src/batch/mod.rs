@@ -410,6 +410,9 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
 }
 
 #[cfg(test)]
+pub(crate) static BATCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::chat::{ChatMessageRequest, ChatRole};
@@ -487,6 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_claim_complete_roundtrip() {
+        let _guard = BATCH_TEST_LOCK.lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-test-{}", Uuid::new_v4());
@@ -528,6 +532,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_workers_never_claim_the_same_job() {
+        let _guard = BATCH_TEST_LOCK.lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-race-{}", Uuid::new_v4());

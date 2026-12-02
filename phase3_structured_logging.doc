@@ -1,0 +1,154 @@
+Phase 3 — Structured Logging with tracing
+
+Goal
+
+Replace unstructured println!/eprintln! output with searchable JSON logs connected to the existing request ID.
+
+Why structured logging matters
+
+A useful log record identifies:
+- request_id
+- HTTP method and path
+- status code
+- latency
+- client identifier when safe
+- model name
+- cache outcome
+- rate-limit outcome
+- upstream result
+- database/Redis failure class
+
+A single request ID should correlate all events from authentication through the HTTP response.
+
+Dependencies
+
+Add these dependencies to Cargo.toml if absent:
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+
+Responsibilities
+
+- tracing creates spans and events.
+- tracing-subscriber collects events and formats them.
+- env-filter controls RUST_LOG filtering.
+- json writes machine-readable log records.
+
+Logger initialization
+
+Initialize once at startup before the application starts:
+
+use tracing_subscriber::{fmt, EnvFilter};
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
+    fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_target(true)
+        .with_thread_ids(true)
+        .init();
+}
+
+Recommended Compose setting:
+
+RUST_LOG=info
+
+Use RUST_LOG=debug only when detailed diagnostics are needed.
+
+Request-ID correlation
+
+Reuse the existing request ID middleware.
+The request ID UUID must be:
+- inserted into request extensions
+- used to create the tracing span
+- included in response logs
+- returned in X-Request-Id
+
+Recommended HTTP span fields:
+- request_id
+- method
+- path
+
+Do not put raw query strings or request bodies into structured fields.
+
+Recommended middleware pattern
+
+1. Existing request ID middleware creates or reuses the UUID.
+2. Logging middleware reads the String from request extensions.
+3. Logging middleware creates an http_request span.
+4. Logging middleware instruments next.run(request).
+5. After completion it records status and latency.
+
+Logging points
+
+Authentication:
+- auth success
+- missing credential
+- invalid credential
+
+Rate limiting:
+- request allowed
+- request rejected with 429
+- Redis unavailable with 503
+
+Cache:
+- cache hit
+- cache miss
+- cache read/write failure
+- pending lock acquired
+- pending lock waited for
+- lock released by correct owner
+
+Ollama:
+- inference started
+- inference completed
+- upstream timeout
+- permanent upstream failure
+- retry attempt
+
+PostgreSQL:
+- metadata saved
+- metadata persistence failed
+- cache-hit record persisted
+
+HTTP request:
+- request started
+- request completed
+- status
+- latency_ms
+
+Security rules
+
+Never log:
+- Authorization headers
+- API keys or bearer tokens
+- Raw prompts or model responses
+- Database passwords
+- Redis credentials
+- Full request or response bodies
+
+Use client IDs only as a stable field, and avoid raw API keys because that would expose secrets and create sensitive identifiers.
+
+Validation
+
+docker compose up -d --build gateway
+docker compose logs -f gateway
+
+Send one authenticated chat request and check for:
+- the same request_id in the response header
+- the same request_id in JSON logs
+- a completion event
+- latency_ms
+- status
+- no credential or prompt material in logs
+
+Success criteria
+
+- Logs are valid structured JSON.
+- RUST_LOG controls verbosity.
+- One request ID correlates all request logs.
+- No API secrets or full prompts are logged.
+- Cache, rate-limit, Ollama, database, and HTTP completion events are visible.

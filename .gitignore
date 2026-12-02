@@ -4,6 +4,9 @@ STARTUP.md
 auth.doc
 rateLimiting.doc
 redis_ttl.doc
-phase*.doc
+DEPLOY>md
 .vscode/
 .DS_Store/
+# local artifacts
+dump.rdb
+.env.prod

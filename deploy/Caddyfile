@@ -1,0 +1,23 @@
+# Caddy terminates HTTPS (automatic Let's Encrypt certificates) and forwards
+# to the gateway. DOMAIN comes from .env, e.g. gateway.example.com or
+# 203-0-113-10.nip.io (free, no domain purchase needed).
+{$DOMAIN} {
+	encode zstd gzip
+
+	# Operator-only report: not reachable from the internet. Use an SSH tunnel
+	# to 127.0.0.1:3421 instead (see DEPLOY.md).
+	@admin path /v1/admin/*
+	respond @admin 404
+
+	request_body {
+		max_size 300KB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	reverse_proxy gateway:3421
+}

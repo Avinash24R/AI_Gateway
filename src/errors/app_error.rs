@@ -23,6 +23,11 @@ pub enum AppErrorKind {
     ModelUnavailable,
     RetryableConnectionFailure,
     Unauthorized,
+    /// The client used up its daily token budget.
+    BudgetExceeded { retry_after_seconds: u64 },
+    /// An identical request is still being computed by another caller.
+    CacheProcessingTimeout,
+    NotFound,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +54,9 @@ impl AppErrorKind {
             Self::InternalServerError => "internal_server_error",
             Self::ModelUnavailable => "model_unavailable",
             Self::Unauthorized => "unauthorized",
+            Self::BudgetExceeded { .. } => "budget_exceeded",
+            Self::CacheProcessingTimeout => "cache_processing_timeout",
+            Self::NotFound => "not_found",
         }
     }
 }
@@ -101,6 +109,21 @@ impl AppError {
                 "unauthorized",
                 "Invalid or missing API key",
             ),
+            AppErrorKind::BudgetExceeded { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "budget_exceeded",
+                "The daily token budget for this client is used up",
+            ),
+            AppErrorKind::CacheProcessingTimeout => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cache_processing_timeout",
+                "The same request is still being processed. Please retry shortly.",
+            ),
+            AppErrorKind::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "The requested resource was not found",
+            ),
         }
     }
 }
@@ -108,6 +131,11 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = self.details();
+        let retry_after = match &self.kind {
+            AppErrorKind::BudgetExceeded { retry_after_seconds } => Some(*retry_after_seconds),
+            AppErrorKind::CacheProcessingTimeout => Some(1),
+            _ => None,
+        };
 
         let body = ApiErrorResponse {
             error: ApiError {
@@ -117,7 +145,15 @@ impl IntoResponse for AppError {
             },
         };
 
-        (status, Json(body)).into_response()
+        match retry_after {
+            Some(seconds) => (
+                status,
+                [(axum::http::header::RETRY_AFTER, seconds.to_string())],
+                Json(body),
+            )
+                .into_response(),
+            None => (status, Json(body)).into_response(),
+        }
     }
 }
 

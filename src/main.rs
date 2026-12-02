@@ -1,26 +1,21 @@
 mod auth;
+mod batch;
+mod budget;
 mod cache;
 mod config;
+mod cost;
 mod db;
 mod errors;
 mod models;
 mod rate_limit;
+mod router;
 mod services;
+mod usage;
 
-use crate::config::{get_optional_env, load_env, AppSettings};
-use tracing_subscriber::{EnvFilter, fmt};
-
-fn init_logging() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
-
-    fmt()
-        .json()
-        .with_env_filter(filter)
-        .with_target(true)
-        .with_thread_ids(true)
-        .init();
-}
+use crate::{
+    config::{get_optional_env, load_env, AppSettings},
+    services::ollama::{create_app_with_state, AppState},
+};
 
 #[cfg(test)]
 mod tests {
@@ -30,20 +25,41 @@ mod tests {
     }
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut signal) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            signal.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+
+    println!("shutdown signal received, draining connections");
+}
+
 #[tokio::main]
 async fn main() {
-    init_logging();
     load_env();
-
-    tracing::info!("Starting Rust AI Gateway");
-
     let database_url = get_optional_env(
         "DATABASE_URL",
         "postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai",
     );
 
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(5)
+        .max_connections(8)
         .connect(&database_url)
         .await
         .expect("failed to connect to postgres");
@@ -55,13 +71,34 @@ async fn main() {
 
     let settings = AppSettings::from_env();
     let ollama_base_url = get_optional_env("OLLAMA_BASE_URL", "http://localhost:11434");
-    let app = services::ollama::create_app(ollama_base_url, pool, settings);
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3421")
+    let state = AppState::try_new(ollama_base_url, pool, settings)
+        .unwrap_or_else(|message| panic!("invalid configuration: {message}"));
+
+    println!(
+        "router: small={} large={} baseline={} | semantic_cache={} | token_budget={} | batch_workers={}",
+        state.router.small_model(),
+        state.router.large_model(),
+        state.pricing.baseline_model(),
+        state.semantic.is_some(),
+        state
+            .budget
+            .as_ref()
+            .map(|budget| budget.daily_limit().to_string())
+            .unwrap_or_else(|| "off".to_string()),
+        state.batch_workers,
+    );
+
+    batch::spawn_workers(state.clone());
+    let app = create_app_with_state(state);
+
+    let bind_addr = get_optional_env("BIND_ADDR", "0.0.0.0:3421");
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
-        .expect("failed to bind to port 3421");
+        .unwrap_or_else(|err| panic!("failed to bind to {bind_addr}: {err}"));
 
-    tracing::info!(address = "0.0.0.0:3421", "Gateway listening");
-
-    axum::serve(listener, app).await.unwrap();
+    println!("gateway is running on http://{bind_addr}");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .unwrap();
 }
-
