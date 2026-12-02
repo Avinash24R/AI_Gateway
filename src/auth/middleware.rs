@@ -17,75 +17,72 @@ pub struct AuthenticatedClient {
     pub client_id: String,
 }
 
+fn request_id_of(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<String>()
+        .cloned()
+        .unwrap_or_else(|| Uuid::new_v4().to_string())
+}
+
+/// Returns the client whose key matches. Every configured key is compared
+/// (no early exit) so response time does not reveal which client matched.
+fn find_client(state: &AppState, provided_key: &str) -> Option<String> {
+    let mut matched: Option<String> = None;
+    for credential in &state.settings.clients {
+        if validate_api_key(provided_key, &credential.api_key) {
+            matched = Some(credential.client_id.clone());
+        }
+    }
+    matched
+}
+
 pub async fn auth_middleware(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, Response>{
-
-    let provided_key = match extract_api_key(request.headers()) {
-        Some(key) => key,
-        None => {
-            let request_id = request
-                .extensions()
-                .get::<String>()
-                .cloned()
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-            tracing::warn!(
-                request_id = %request_id,
-                result = "missing",
-                "Authentication failed"
-            );
-
-            return Err(
-                AppError {
-                    kind: AppErrorKind::Unauthorized,
-                    request_id,
-                }
-                .into_response(),
-            );
+) -> Result<Response, Response> {
+    let unauthorized = |request: &Request| {
+        AppError {
+            kind: AppErrorKind::Unauthorized,
+            request_id: request_id_of(request),
         }
+        .into_response()
     };
-    let expected_key = &state.settings.gateway_api_key;
-    if !validate_api_key(&provided_key, &expected_key) {
-        let request_id = request
-            .extensions()
-            .get::<String>()
-            .cloned()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        tracing::warn!(
-            request_id = %request_id,
-            result = "invalid",
-            "Authentication failed"
-        );
+    let Some(provided_key) = extract_api_key(request.headers()) else {
+        return Err(unauthorized(&request));
+    };
 
-        return Err(
-            AppError {
-                kind: AppErrorKind::Unauthorized,
-                request_id,
-            }
-            .into_response()
-        );
+    let Some(client_id) = find_client(&state, &provided_key) else {
+        return Err(unauthorized(&request));
+    };
+
+    request
+        .extensions_mut()
+        .insert(AuthenticatedClient { client_id });
+
+    Ok(next.run(request).await)
+}
+
+/// Guards `/v1/admin/*`. Disabled (always 401) unless GATEWAY_ADMIN_KEY is set.
+pub async fn admin_middleware(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Response> {
+    let allowed = match (&state.settings.admin_api_key, extract_api_key(request.headers())) {
+        (Some(expected), Some(provided)) => validate_api_key(&provided, expected),
+        _ => false,
+    };
+
+    if !allowed {
+        return Err(AppError {
+            kind: AppErrorKind::Unauthorized,
+            request_id: request_id_of(&request),
+        }
+        .into_response());
     }
-
-    request.extensions_mut().insert(AuthenticatedClient {
-        client_id: "default-client".to_string(),
-    });
-
-    let request_id = request
-        .extensions()
-        .get::<String>()
-        .cloned()
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-    tracing::info!(
-        request_id = %request_id,
-        client_id = "default-client",
-        result = "success",
-        "Authentication succeeded"
-    );
 
     Ok(next.run(request).await)
 }
