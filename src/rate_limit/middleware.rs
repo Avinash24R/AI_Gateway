@@ -72,13 +72,34 @@ pub async fn rate_limit_middleware(
         })?;
 
     match rate_limiter.check_and_consume(&client_id).await {
-        Ok(decision) if decision.allowed => Ok(next.run(request).await),
+        Ok(decision) if decision.allowed => {
+            tracing::info!(
+                request_id = %request_id,
+                client_id = %client_id,
+                result = "allowed",
+                "Rate limit check allowed request"
+            );
+            Ok(next.run(request).await)
+        }
         Ok(decision) => {
             let retry_after = decision.retry_after_seconds.unwrap_or(1);
+            tracing::warn!(
+                request_id = %request_id,
+                client_id = %client_id,
+                retry_after_seconds = retry_after,
+                result = "rejected",
+                "Rate limit rejected request"
+            );
             Err(rate_limited_response(&request_id, retry_after))
         }
         Err(err) => {
-            eprintln!("rate limit service unavailable for client {client_id}: {err}");
+            tracing::error!(
+                request_id = %request_id,
+                client_id = %client_id,
+                error = %err,
+                result = "redis_error",
+                "Rate limit Redis unavailable"
+            );
             Err(rate_limit_unavailable_response(&request_id))
         }
     }

@@ -26,14 +26,22 @@ pub async fn auth_middleware(
     let provided_key = match extract_api_key(request.headers()) {
         Some(key) => key,
         None => {
+            let request_id = request
+                .extensions()
+                .get::<String>()
+                .cloned()
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+            tracing::warn!(
+                request_id = %request_id,
+                result = "missing",
+                "Authentication failed"
+            );
+
             return Err(
                 AppError {
                     kind: AppErrorKind::Unauthorized,
-                    request_id: request
-                        .extensions()
-                        .get::<String>()
-                        .cloned()
-                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    request_id,
                 }
                 .into_response(),
             );
@@ -41,14 +49,22 @@ pub async fn auth_middleware(
     };
     let expected_key = &state.settings.gateway_api_key;
     if !validate_api_key(&provided_key, &expected_key) {
+        let request_id = request
+            .extensions()
+            .get::<String>()
+            .cloned()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        tracing::warn!(
+            request_id = %request_id,
+            result = "invalid",
+            "Authentication failed"
+        );
+
         return Err(
             AppError {
                 kind: AppErrorKind::Unauthorized,
-                request_id: request
-                        .extensions()
-                        .get::<String>()
-                        .cloned()
-                        .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                request_id,
             }
             .into_response()
         );
@@ -57,6 +73,19 @@ pub async fn auth_middleware(
     request.extensions_mut().insert(AuthenticatedClient {
         client_id: "default-client".to_string(),
     });
+
+    let request_id = request
+        .extensions()
+        .get::<String>()
+        .cloned()
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    tracing::info!(
+        request_id = %request_id,
+        client_id = "default-client",
+        result = "success",
+        "Authentication succeeded"
+    );
 
     Ok(next.run(request).await)
 }

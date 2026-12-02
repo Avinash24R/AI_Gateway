@@ -307,22 +307,52 @@ async fn chat_completions(
                                 .save_request(cache_hit)
                                 .await
                             {
-                                eprintln!(
-                                    "failed to persist cache-hit metadata for request_id={request_id}: {err}"
+                                tracing::error!(
+                                    request_id = %request_id,
+                                    client_id = %client.client_id,
+                                    error = %err,
+                                    "Failed to persist cache-hit metadata"
                                 );
                             }
 
+                            tracing::info!(
+                                request_id = %request_id,
+                                client_id = %client.client_id,
+                                model = %cached.model,
+                                result = "hit",
+                                "Cache lookup completed"
+                            );
+
                             return (StatusCode::OK, Json(cached)).into_response();
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            tracing::info!(
+                                request_id = %request_id,
+                                client_id = %client.client_id,
+                                result = "miss",
+                                "Cache lookup completed"
+                            );
+                        }
                         Err(err) => {
-                            eprintln!("cache read failed for key={cache_key}: {err}");
+                            tracing::warn!(
+                                request_id = %request_id,
+                                client_id = %client.client_id,
+                                error = %err,
+                                result = "read_error",
+                                "Cache unavailable"
+                            );
                         }
                     }
 
                     match cache.acquire_pending(&cache_key).await {
                         Ok(Some(token)) => {
                             pending_lock_token = Some(token);
+                            tracing::debug!(
+                                request_id = %request_id,
+                                client_id = %client.client_id,
+                                result = "lock_acquired",
+                                "Cache pending lock acquired"
+                            );
                         }
                         Ok(None) => {
                             match cache
@@ -351,10 +381,21 @@ async fn chat_completions(
                                         .save_request(cache_hit)
                                         .await
                                     {
-                                        eprintln!(
-                                            "failed to persist cache-hit metadata for request_id={request_id}: {err}"
+                                        tracing::error!(
+                                            request_id = %request_id,
+                                            client_id = %client.client_id,
+                                            error = %err,
+                                            "Failed to persist cache-hit metadata"
                                         );
                                     }
+
+                                    tracing::info!(
+                                        request_id = %request_id,
+                                        client_id = %client.client_id,
+                                        model = %cached.model,
+                                        result = "hit",
+                                        "Cache lookup completed"
+                                    );
 
                                     return (StatusCode::OK, Json(cached)).into_response();
                                 }
@@ -372,12 +413,17 @@ async fn chat_completions(
                                         .into_response();
                                 }
                                 Err(err) => {
-                                    eprintln!("cache wait failed for key={cache_key}: {err}");
+                                    tracing::error!(
+                                        request_id = %request_id,
+                                        client_id = %client.client_id,
+                                        error = %err,
+                                        "Cache wait failed"
+                                    );
                                 }
                             }
                         }
                         Err(err) => {
-                            eprintln!("cache pending lock failed for key={cache_key}: {err}");
+                            tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock failed");
                         }
                     }
                 }
@@ -390,6 +436,15 @@ async fn chat_completions(
                 messages: &req.messages,
                 stream: false,
             };
+
+            tracing::info!(
+                request_id = %request_id,
+                client_id = %client.client_id,
+                model = %req.model,
+                "Starting Ollama inference"
+            );
+
+            let upstream_start = std::time::Instant::now();
 
             match call_ollama_with_retry(&state, &url, &upstream_req).await {
                 Ok(upstream_response) => {
@@ -422,11 +477,11 @@ async fn chat_completions(
                     if should_cache_response(req.stream, true) {
                         if let Some(cache) = state.cache.clone() {
                             if let Err(err) = cache.set_json(&cache_key, &body).await {
-                                eprintln!("cache write failed for key={cache_key}: {err}");
+                                tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache write failed");
                             }
                             if let Some(token) = pending_lock_token.as_deref() {
                                 if let Err(err) = cache.release_pending(&cache_key, token).await {
-                                    eprintln!("cache pending lock release failed for key={cache_key}: {err}");
+                                    tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock release failed");
                                 }
                             }
                         }
@@ -444,9 +499,30 @@ async fn chat_completions(
                         error_code: None,
                     };
 
-                    if let Err(err) = ChatRepository::new(state.db.clone()).save_request(metadata).await {
-                        eprintln!("failed to persist chat request metadata for request_id={request_id}: {err}");
+                    match ChatRepository::new(state.db.clone()).save_request(metadata).await {
+                        Ok(()) => tracing::info!(
+                            request_id = %request_id,
+                            client_id = %client.client_id,
+                            status = "success",
+                            "PostgreSQL request metadata saved"
+                        ),
+                        Err(err) => tracing::error!(
+                            request_id = %request_id,
+                            client_id = %client.client_id,
+                            error = %err,
+                            status = "persistence_error",
+                            "Failed to persist success request metadata"
+                        ),
                     }
+
+                    tracing::info!(
+                        request_id = %request_id,
+                        client_id = %client.client_id,
+                        model = %upstream_response.model,
+                        latency_ms = upstream_start.elapsed().as_millis() as u64,
+                        result = "success",
+                        "Ollama inference completed"
+                    );
 
                     return (StatusCode::OK, Json(body)).into_response();
                 }
@@ -455,7 +531,7 @@ async fn chat_completions(
                         if let Some(cache) = state.cache.clone() {
                             if let Some(token) = pending_lock_token.as_deref() {
                                 if let Err(err) = cache.release_pending(&cache_key, token).await {
-                                    eprintln!("cache pending lock release failed for key={cache_key}: {err}");
+                                    tracing::error!(request_id = %request_id, client_id = %client.client_id, error = %err, "cache pending lock release failed");
                                 }
                             }
                         }
@@ -481,8 +557,24 @@ async fn chat_completions(
                     };
 
                     if let Err(err) = ChatRepository::new(state.db.clone()).save_request(failed_request).await {
-                        eprintln!("failed to persist failed chat request metadata for request_id={request_id}: {err}");
+                        tracing::error!(
+                            request_id = %request_id,
+                            client_id = %client.client_id,
+                            error = %err,
+                            status = "persistence_error",
+                            "Failed to persist failed request metadata"
+                        );
                     }
+
+                    tracing::error!(
+                        request_id = %request_id,
+                        client_id = %client.client_id,
+                        model = %req.model,
+                        error = ?outcome,
+                        latency_ms = upstream_start.elapsed().as_millis() as u64,
+                        result = "failure",
+                        "Ollama inference failed"
+                    );
 
                     return AppError { kind, request_id }.into_response();
                 }
@@ -497,11 +589,41 @@ async fn chat_completions(
 }
 
 async fn request_id_middleware(mut req: Request, next: Next) -> Response {
+    use tracing::{Instrument, info_span};
+
+    let start = std::time::Instant::now();
     let request_id = Uuid::new_v4().to_string();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
     req.extensions_mut().insert(request_id.clone());
 
-    let mut response = next.run(req).await;
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+        "HTTP request received"
+    );
+
+    let span = info_span!(
+        "http_request",
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+    );
+
+    let mut response = next.run(req).instrument(span).await;
     response.headers_mut().insert("x-request-id", request_id.parse().unwrap());
+
+    tracing::info!(
+        request_id = %request_id,
+        method = %method,
+        path = %path,
+        status = response.status().as_u16(),
+        latency_ms = start.elapsed().as_millis() as u64,
+        "HTTP request completed"
+    );
+
     response
 }
 

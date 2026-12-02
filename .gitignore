@@ -4,6 +4,6 @@ STARTUP.md
 auth.doc
 rateLimiting.doc
 redis_ttl.doc
-
+phase*.doc
 .vscode/
 .DS_Store/
