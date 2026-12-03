@@ -22,6 +22,8 @@ pub struct NewChatRequest {
     pub origin: String,
     pub cost_usd: f64,
     pub baseline_cost_usd: f64,
+    /// TIRAC decision: `cacheable`, `exact_only` or `non_cacheable`; `None` in basic mode.
+    pub cache_eligibility: Option<String>,
 }
 
 impl Default for NewChatRequest {
@@ -43,6 +45,7 @@ impl Default for NewChatRequest {
             origin: "interactive".to_string(),
             cost_usd: 0.0,
             baseline_cost_usd: 0.0,
+            cache_eligibility: None,
         }
     }
 }
@@ -91,9 +94,10 @@ impl ChatRepository {
                 cache_layer,
                 origin,
                 cost_usd,
-                baseline_cost_usd
+                baseline_cost_usd,
+                cache_eligibility
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
             "#,
         )
         .bind(request.request_id)
@@ -112,6 +116,7 @@ impl ChatRepository {
         .bind(request.origin)
         .bind(request.cost_usd)
         .bind(request.baseline_cost_usd)
+        .bind(request.cache_eligibility)
         .execute(&self.pool)
         .await?;
 

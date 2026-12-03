@@ -23,14 +23,17 @@ use uuid::Uuid;
 use crate::{
     batch::{self, BatchRepository},
     budget::TokenBudget,
-    cache::{RedisCache, SemanticCache},
+    cache::{
+        policy::{CacheContext, CachePolicy, TiracPolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE, DEFAULT_PRODUCT_TERMS},
+        RedisCache, SemanticCache,
+    },
     config::AppSettings,
     cost::PricingTable,
     errors::app_error::AppErrorKind,
     models::chat::{ChatCompletionRequest, ChatMessageRequest, ChatRole},
     router::ModelRouter,
     services::{
-        completion::{run_completion, Origin, ServedBy},
+        completion::{run_completion, run_completion_with, Origin, ServedBy},
         embeddings::Embedder,
         ollama::{create_app_with_state, AppState},
     },
@@ -371,8 +374,6 @@ async fn budget_blocks_model_calls_but_not_cache_hits() {
 
 #[tokio::test]
 async fn batch_items_are_processed_by_background_worker() {
-    let _guard = crate::batch::BATCH_TEST_LOCK.lock().await;
-    crate::config::load_env();
     let (mut state, mock) = base_state(Mock::default()).await;
     state.batch_workers = 1;
     batch::spawn_workers(state.clone());
@@ -506,4 +507,235 @@ async fn http_batch_endpoints_validate_and_scope_by_client() {
 
     let unauthenticated = app.oneshot(request("GET", &url, None, None)).await.unwrap();
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+}
+
+// ---------------------------------------------------------------------------
+// TIRAC safe-caching policy: adversarial isolation tests.
+// ---------------------------------------------------------------------------
+
+fn tirac_policy() -> CachePolicy {
+    CachePolicy::Tirac(Box::new(
+        TiracPolicy::new(
+            "e2e-tirac-secret-0123456789abcdef",
+            DEFAULT_NON_CACHEABLE,
+            DEFAULT_EXACT_ONLY,
+            DEFAULT_PRODUCT_TERMS,
+            0.97,
+            900,
+        )
+        .unwrap(),
+    ))
+}
+
+async fn tirac_state() -> (AppState, Mock) {
+    let (mut state, mock) = base_state(Mock::default()).await;
+    state.cache = Some(RedisCache::new(redis(), 60));
+    state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
+    state.embedder = Some(Embedder::new(state.base_url.clone(), "mock-embed"));
+    state.policy = tirac_policy();
+    (state, mock)
+}
+
+async fn call_ctx(
+    state: &AppState,
+    client: &str,
+    req: ChatCompletionRequest,
+    ctx: &CacheContext,
+) -> crate::services::completion::CompletionOutcome {
+    run_completion_with(state, client, Uuid::new_v4(), req, Origin::Interactive, ctx)
+        .await
+        .unwrap()
+}
+
+const Q: &str = "how do i reset the home router";
+const Q_SIMILAR: &str = "how do i reset the home router please";
+
+#[tokio::test]
+async fn tirac_never_shares_answers_across_tenants() {
+    let (state, mock) = tirac_state().await;
+    let (a, b) = (unique_client(), unique_client());
+    let ctx = CacheContext::default();
+
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::Upstream);
+    // Identical question from another tenant: miss.
+    assert_eq!(call_ctx(&state, &b, chat("m", Q), &ctx).await.served_by, ServedBy::Upstream);
+    // Similar question from a third tenant: miss as well.
+    let c = unique_client();
+    assert_eq!(call_ctx(&state, &c, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(mock.calls(), 3);
+}
+
+#[tokio::test]
+async fn tirac_same_tenant_gets_exact_and_semantic_hits() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+
+    let first = call_ctx(&state, &a, chat("m", Q), &ctx).await;
+    assert_eq!(first.eligibility, Some("cacheable"));
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::SemanticCache);
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn tirac_scope_and_context_version_partition_the_cache() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let user = CacheContext { scope: Some("role:user".into()), context_version: Some("v1".into()) };
+    let admin = CacheContext { scope: Some("role:admin".into()), ..user.clone() };
+    let v2 = CacheContext { context_version: Some("v2".into()), ..user.clone() };
+
+    call_ctx(&state, &a, chat("m", Q), &user).await;
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &user).await.served_by, ServedBy::ExactCache);
+    // Each other context sees neither the identical nor a similar question.
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &admin).await.served_by, ServedBy::Upstream);
+    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &v2).await.served_by, ServedBy::Upstream);
+    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &CacheContext::default()).await.served_by, ServedBy::Upstream);
+    assert_eq!(mock.calls(), 4);
+}
+
+#[tokio::test]
+async fn tirac_model_change_is_a_miss() {
+    let (state, _mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    call_ctx(&state, &a, chat("model-one", Q), &ctx).await;
+    assert_eq!(call_ctx(&state, &a, chat("model-two", Q), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(call_ctx(&state, &a, chat("model-three", Q_SIMILAR), &ctx).await.served_by, ServedBy::Upstream);
+}
+
+#[tokio::test]
+async fn tirac_sensitive_requests_are_never_stored_or_served() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let prompt = "what is my account balance";
+    for _ in 0..3 {
+        let outcome = call_ctx(&state, &a, chat("m", prompt), &ctx).await;
+        assert_eq!(outcome.served_by, ServedBy::Upstream);
+        assert_eq!(outcome.eligibility, Some("non_cacheable"));
+    }
+    assert_eq!(mock.calls(), 3);
+}
+
+#[tokio::test]
+async fn tirac_code_is_exact_only() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let code = "explain this snippet ```let x = compute(1);``` in simple words";
+    let similar = "explain this snippet ```let x = compute(1);``` in simple words please";
+
+    assert_eq!(call_ctx(&state, &a, chat("m", code), &ctx).await.eligibility, Some("exact_only"));
+    assert_eq!(call_ctx(&state, &a, chat("m", code), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(call_ctx(&state, &a, chat("m", similar), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn tirac_product_questions_need_a_stricter_match() {
+    let (state, _mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let product = "what is the pricing for the team tier";
+    let product_similar = "what is the pricing for the team tier please";
+
+    call_ctx(&state, &a, chat("m", product), &ctx).await;
+    // ~0.94 similarity: enough for a general question, not for pricing.
+    assert_eq!(call_ctx(&state, &a, chat("m", product_similar), &ctx).await.served_by, ServedBy::Upstream);
+    // Exact repeats are still served.
+    assert_eq!(call_ctx(&state, &a, chat("m", product), &ctx).await.served_by, ServedBy::ExactCache);
+
+    call_ctx(&state, &a, chat("m", Q), &ctx).await;
+    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::SemanticCache);
+}
+
+#[tokio::test]
+async fn tirac_fails_closed_when_namespace_store_is_down() {
+    let (mut state, mock) = tirac_state().await;
+    state.cache = Some(RedisCache::new(redis::Client::open("redis://127.0.0.1:1/").unwrap(), 60));
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    for _ in 0..2 {
+        let outcome = call_ctx(&state, &a, chat("m", Q), &ctx).await;
+        assert_eq!(outcome.served_by, ServedBy::Upstream);
+        assert_eq!(outcome.eligibility, Some("non_cacheable"));
+    }
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn tirac_http_invalidation_headers_and_rejections() {
+    let (mut state, mock) = tirac_state().await;
+    let acme = format!("acme{}", Uuid::new_v4().simple());
+    let beta = format!("beta{}", Uuid::new_v4().simple());
+    state.settings.clients = vec![
+        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into() },
+        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into() },
+    ];
+    let db = state.db.clone();
+    let app = create_app_with_state(state);
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": Q}]});
+    let post = |key: &str, body: Value| request("POST", "/v1/chat/completions", Some(key), Some(body));
+
+    let first = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    assert_eq!(first.headers()["x-gateway-cache"], "miss");
+    assert_eq!(first.headers()["x-gateway-cache-eligibility"], "cacheable");
+    let second = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    assert_eq!(second.headers()["x-gateway-cache"], "exact");
+    // Warm beta too so we can prove acme's invalidation leaves it alone.
+    app.clone().oneshot(post("beta-secret-key", body.clone())).await.unwrap();
+
+    // A different scope header is a different cache.
+    let scoped = {
+        let mut req = post("acme-secret-key", body.clone());
+        req.headers_mut().insert("x-cache-scope", "role:admin".parse().unwrap());
+        app.clone().oneshot(req).await.unwrap()
+    };
+    assert_eq!(scoped.headers()["x-gateway-cache"], "miss");
+
+    // Invalidate acme only.
+    let invalidated = app.clone().oneshot(request("POST", "/v1/cache/invalidate", Some("acme-secret-key"), None)).await.unwrap();
+    assert_eq!(invalidated.status(), StatusCode::OK);
+    assert_eq!(json_body(invalidated).await["namespace"], 1);
+    let after = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    assert_eq!(after.headers()["x-gateway-cache"], "miss");
+    let beta_after = app.clone().oneshot(post("beta-secret-key", body.clone())).await.unwrap();
+    assert_eq!(beta_after.headers()["x-gateway-cache"], "exact");
+
+    // Unknown / revoked key: 401, and invalidation needs a key too.
+    assert_eq!(app.clone().oneshot(post("revoked-key", body.clone())).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.clone().oneshot(request("POST", "/v1/cache/invalidate", Some("revoked-key"), None)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // The tenant can never be chosen from the body.
+    let spoof = json!({"model": "m", "tenant_id": beta, "messages": [{"role": "user", "content": Q}]});
+    assert_eq!(app.clone().oneshot(post("acme-secret-key", spoof)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+    // Malformed cache headers are rejected, not ignored.
+    let mut bad = post("acme-secret-key", body.clone());
+    bad.headers_mut().insert("x-cache-scope", "x".repeat(300).parse().unwrap());
+    assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+    assert!(mock.calls() >= 4);
+    let recorded: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM chat_requests WHERE client_id = $1 AND cache_eligibility = 'cacheable'",
+    )
+    .bind(&acme)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(recorded.0 >= 3);
+}
+
+#[tokio::test]
+async fn invalidation_is_refused_in_basic_mode() {
+    let (mut state, _mock) = base_state(Mock::default()).await;
+    state.settings.clients = vec![crate::config::settings::ClientCredential {
+        client_id: unique_client(),
+        api_key: "acme-secret-key".into(),
+    }];
+    let app = create_app_with_state(state);
+    let response = app.oneshot(request("POST", "/v1/cache/invalidate", Some("acme-secret-key"), None)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }

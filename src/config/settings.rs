@@ -38,6 +38,24 @@ pub const DEFAULT_CLIENT_ID: &str = "default-client";
 const PLACEHOLDER_KEY: &str = "replace-with-a-long-random-secret";
 const MIN_SECRET_LEN: usize = 16;
 
+/// Returns true for empty, short, or clearly placeholder secrets.
+///
+/// This is shared by API-key and HMAC-secret validation so all configuration
+/// paths enforce the same baseline strength requirements.
+pub fn is_weak_secret(secret: &str) -> bool {
+    let secret = secret.trim();
+    if secret.is_empty() || secret.len() < MIN_SECRET_LEN {
+        return true;
+    }
+
+    let lower = secret.to_lowercase();
+    secret == PLACEHOLDER_KEY
+        || lower.contains("change-me")
+        || lower.contains("replace-with")
+        || lower.contains("placeholder")
+        || lower.contains("example-secret")
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientCredential {
     pub client_id: String,
@@ -112,12 +130,13 @@ impl AppSettings {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
+        let weak = is_weak_secret;
+
         if !allow_insecure {
-            let weak = |secret: &str| secret == PLACEHOLDER_KEY || secret.len() < MIN_SECRET_LEN;
             for client in &clients {
                 if weak(&client.api_key) {
                     return Err(format!(
-                        "API key for client '{}' is a placeholder or shorter than {MIN_SECRET_LEN} characters; \
+                        "API key for client '{}' is weak; \
                          generate one with `openssl rand -hex 32` (or set ALLOW_INSECURE_DEV_KEY=true for local dev only)",
                         client.client_id
                     ));
@@ -215,5 +234,14 @@ mod tests {
         assert_eq!(settings.clients.len(), 1);
         assert_eq!(settings.clients[0].client_id, DEFAULT_CLIENT_ID);
         assert_eq!(settings.gateway_api_key, "secret-value");
+    }
+
+    #[test]
+    fn weak_secret_validation_covers_placeholders() {
+        assert!(is_weak_secret(""));
+        assert!(is_weak_secret("short"));
+        assert!(is_weak_secret("replace-with-a-long-random-secret"));
+        assert!(is_weak_secret("change-me-please-now-0000"));
+        assert!(!is_weak_secret("unit-test-secret-0123456789"));
     }
 }

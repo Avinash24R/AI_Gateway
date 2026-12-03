@@ -1,4 +1,5 @@
 pub mod key;
+pub mod policy;
 pub mod redis;
 pub mod semantic;
 

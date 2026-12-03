@@ -17,12 +17,16 @@ use crate::{
     auth::middleware::{admin_middleware, auth_middleware, AuthenticatedClient},
     batch,
     budget::TokenBudget,
-    cache::{RedisCache, SemanticCache},
+    cache::{
+        policy::{self, CacheContext, CachePolicy, TiracPolicy},
+        RedisCache, SemanticCache,
+    },
     config::{env_bool, env_parse, get_optional_env, AppSettings},
     cost::{Price, PricingTable},
     errors::app_error::{map_json_rejection, AppError, AppErrorKind},
     models::chat::{
-        ChatCompletionRequest, ChatResponse, OllamaChatRequest, OllamaChatResponse,
+        ChatCompletionRequest, ChatMessageRequest, ChatResponse, ChatRole, OllamaChatRequest,
+        OllamaChatResponse,
     },
     rate_limit::{
         middleware::rate_limit_middleware,
@@ -30,7 +34,7 @@ use crate::{
     },
     router::ModelRouter,
     services::{
-        completion::{run_completion, CompletionOutcome, Origin},
+        completion::{run_completion_with, CompletionOutcome, Origin},
         embeddings::Embedder,
     },
     usage,
@@ -50,6 +54,7 @@ pub struct AppState {
     pub embedder: Option<Embedder>,
     pub budget: Option<TokenBudget>,
     pub batch_workers: usize,
+    pub policy: CachePolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +170,27 @@ fn build_semantic(base_url: &str) -> Result<(Option<SemanticCache>, Option<Embed
     Ok((Some(cache), Some(embedder)))
 }
 
+fn build_policy(cache_enabled: bool) -> Result<CachePolicy, String> {
+    match get_optional_env("CACHE_POLICY", "basic").to_lowercase().as_str() {
+        "basic" => Ok(CachePolicy::Basic),
+        "tirac" => {
+            if !cache_enabled {
+                return Err("CACHE_POLICY=tirac needs CACHE_ENABLED=true (the tenant namespace lives in Redis)".to_string());
+            }
+            let secret = std::env::var("CACHE_KEY_HMAC_SECRET").unwrap_or_default();
+            Ok(CachePolicy::Tirac(Box::new(TiracPolicy::new(
+                &secret,
+                &get_optional_env("TIRAC_NON_CACHEABLE_TERMS", policy::DEFAULT_NON_CACHEABLE),
+                &get_optional_env("TIRAC_EXACT_ONLY_TERMS", policy::DEFAULT_EXACT_ONLY),
+                &get_optional_env("TIRAC_PRODUCT_TERMS", policy::DEFAULT_PRODUCT_TERMS),
+                env_parse("TIRAC_PRODUCT_THRESHOLD", 0.97)?,
+                env_parse("TIRAC_PRODUCT_TTL_SECONDS", 900)?,
+            )?)))
+        }
+        other => Err(format!("CACHE_POLICY must be 'basic' or 'tirac', got '{other}'")),
+    }
+}
+
 fn build_budget() -> Result<Option<TokenBudget>, String> {
     let daily_limit: u64 = env_parse("DAILY_TOKEN_BUDGET", 0)?;
     if daily_limit == 0 {
@@ -187,6 +213,8 @@ impl AppState {
 
         let (router, pricing) = build_router_and_pricing()?;
         let (semantic, embedder) = build_semantic(&base_url)?;
+        let cache = build_cache()?;
+        let policy = build_policy(cache.is_some())?;
 
         Ok(Self {
             client,
@@ -194,13 +222,14 @@ impl AppState {
             db,
             settings,
             rate_limiter: build_rate_limiter()?,
-            cache: build_cache()?,
+            cache,
             router,
             pricing,
             semantic,
             embedder,
             budget: build_budget()?,
             batch_workers: env_parse("BATCH_WORKERS", 1)?,
+            policy,
         })
     }
 
@@ -338,16 +367,65 @@ fn with_gateway_headers(outcome: &CompletionOutcome) -> Response {
     set_header(headers, "x-gateway-route-reason", &outcome.route_reason);
     set_header(headers, "x-gateway-cost-usd", &format!("{:.6}", outcome.cost_usd));
     set_header(headers, "x-gateway-saved-usd", &format!("{:.6}", outcome.saved_usd()));
+    if let Some(eligibility) = outcome.eligibility {
+        set_header(headers, "x-gateway-cache-eligibility", eligibility);
+    }
     if let Some(similarity) = outcome.similarity {
         set_header(headers, "x-gateway-similarity", &format!("{similarity:.4}"));
     }
     response
 }
 
+/// Reads the optional `x-cache-scope` / `x-context-version` headers.
+fn cache_context(headers: &HeaderMap) -> Result<CacheContext, &'static str> {
+    let read = |name: &str| -> Result<Option<String>, &'static str> {
+        match headers.get(name) {
+            None => Ok(None),
+            Some(value) => value
+                .to_str()
+                .map_err(|_| "cache headers must be printable ASCII")
+                .and_then(CacheContext::sanitize)
+                .map(Some),
+        }
+    };
+    Ok(CacheContext {
+        scope: read("x-cache-scope")?,
+        context_version: read("x-context-version")?,
+    })
+}
+
+/// `POST /v1/cache/invalidate`: orphans everything this client has cached
+/// (TIRAC only). Other tenants are unaffected.
+async fn invalidate_cache(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<String>,
+    Extension(client): Extension<AuthenticatedClient>,
+) -> Response {
+    let (CachePolicy::Tirac(policy), Some(cache)) = (&state.policy, &state.cache) else {
+        return AppError {
+            kind: AppErrorKind::InvalidRequest("cache invalidation requires CACHE_POLICY=tirac"),
+            request_id,
+        }
+        .into_response();
+    };
+    match cache.increment(&policy.namespace_key(&client.client_id)).await {
+        Ok(namespace) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "client_id": client.client_id, "namespace": namespace })),
+        )
+            .into_response(),
+        Err(err) => {
+            eprintln!("cache invalidation failed for client {}: {err}", client.client_id);
+            AppError { kind: AppErrorKind::InternalServerError, request_id }.into_response()
+        }
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(request_id): Extension<String>,
     Extension(client): Extension<AuthenticatedClient>,
+    headers: HeaderMap,
     req: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
     let req = match req {
@@ -366,9 +444,26 @@ async fn chat_completions(
         .into_response();
     }
 
+    let cache_ctx = match cache_context(&headers) {
+        Ok(ctx) => ctx,
+        Err(message) => {
+            return AppError { kind: AppErrorKind::InvalidRequest(message), request_id }
+                .into_response();
+        }
+    };
+
     let request_uuid = Uuid::parse_str(&request_id).unwrap_or_else(|_| Uuid::new_v4());
 
-    match run_completion(&state, &client.client_id, request_uuid, req, Origin::Interactive).await {
+    match run_completion_with(
+        &state,
+        &client.client_id,
+        request_uuid,
+        req,
+        Origin::Interactive,
+        &cache_ctx,
+    )
+    .await
+    {
         Ok(outcome) => with_gateway_headers(&outcome),
         Err(kind) => AppError { kind, request_id }.into_response(),
     }
@@ -395,6 +490,7 @@ pub fn create_app_with_state(state: AppState) -> Router {
         .route("/v1/batches", post(batch::submit_batch))
         .route("/v1/batches/{batch_id}", get(batch::get_batch))
         .route("/v1/usage", get(usage::client_usage))
+        .route("/v1/cache/invalidate", post(invalidate_cache))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -423,7 +519,6 @@ pub fn create_app_with_state(state: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::chat::{ChatMessageRequest, ChatRole};
 
     #[test]
     fn upstream_failure_is_never_cacheable() {

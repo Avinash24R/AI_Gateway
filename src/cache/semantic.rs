@@ -144,6 +144,7 @@ impl SemanticCache {
         })
     }
 
+
     /// `embedding` must already be normalized (see [`normalize`]).
     pub async fn lookup(
         &self,
@@ -151,6 +152,19 @@ impl SemanticCache {
         embedding: &[f32],
         guard: &str,
     ) -> redis::RedisResult<Option<SemanticHit>> {
+        self.lookup_with_threshold(context, embedding, guard, self.threshold).await
+    }
+
+    /// Like [`lookup`](Self::lookup) with a caller-chosen threshold, never
+    /// lower than the configured one (a stricter category can only tighten it).
+    pub async fn lookup_with_threshold(
+        &self,
+        context: &str,
+        embedding: &[f32],
+        guard: &str,
+        threshold: f32,
+    ) -> redis::RedisResult<Option<SemanticHit>> {
+        let threshold = threshold.max(self.threshold);
         let mut conn = self.client.get_multiplexed_async_connection().await?;
         let keys: Vec<String> = redis::cmd("LRANGE")
             .arg(context)
@@ -175,7 +189,7 @@ impl SemanticCache {
             .filter_map(|raw| serde_json::from_str::<Entry>(&raw).ok())
             .collect();
 
-        Ok(best_match(embedding, guard, entries, self.threshold))
+        Ok(best_match(embedding, guard, entries, threshold))
     }
 
     pub async fn store(
@@ -184,6 +198,17 @@ impl SemanticCache {
         embedding: Vec<f32>,
         guard: &str,
         response: &ChatResponse,
+    ) -> redis::RedisResult<()> {
+        self.store_with_ttl(context, embedding, guard, response, self.ttl_seconds).await
+    }
+
+    pub async fn store_with_ttl(
+        &self,
+        context: &str,
+        embedding: Vec<f32>,
+        guard: &str,
+        response: &ChatResponse,
+        ttl_seconds: u64,
     ) -> redis::RedisResult<()> {
         let payload = serde_json::to_string(&Entry {
             embedding,
@@ -207,7 +232,7 @@ impl SemanticCache {
             .arg(&entry_key)
             .arg(payload)
             .arg("EX")
-            .arg(self.ttl_seconds)
+            .arg(ttl_seconds)
             .ignore()
             .cmd("LPUSH")
             .arg(context)
@@ -220,7 +245,7 @@ impl SemanticCache {
             .ignore()
             .cmd("EXPIRE")
             .arg(context)
-            .arg(self.ttl_seconds)
+            .arg(ttl_seconds)
             .ignore()
             .query_async(&mut conn)
             .await?;

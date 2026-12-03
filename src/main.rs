@@ -53,6 +53,10 @@ async fn shutdown_signal() {
 #[tokio::main]
 async fn main() {
     load_env();
+    // Validate secrets first so a weak or placeholder key fails immediately,
+    // before the service touches the database.
+    let settings = AppSettings::from_env();
+
     let database_url = get_optional_env(
         "DATABASE_URL",
         "postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai",
@@ -69,16 +73,19 @@ async fn main() {
         .await
         .expect("failed to apply migrations");
 
-    let settings = AppSettings::from_env();
     let ollama_base_url = get_optional_env("OLLAMA_BASE_URL", "http://localhost:11434");
     let state = AppState::try_new(ollama_base_url, pool, settings)
         .unwrap_or_else(|message| panic!("invalid configuration: {message}"));
 
     println!(
-        "router: small={} large={} baseline={} | semantic_cache={} | token_budget={} | batch_workers={}",
+        "router: small={} large={} baseline={} | cache_policy={} | semantic_cache={} | token_budget={} | batch_workers={}",
         state.router.small_model(),
         state.router.large_model(),
         state.pricing.baseline_model(),
+        match state.policy {
+            crate::cache::policy::CachePolicy::Basic => "basic",
+            crate::cache::policy::CachePolicy::Tirac(_) => "tirac",
+        },
         state.semantic.is_some(),
         state
             .budget

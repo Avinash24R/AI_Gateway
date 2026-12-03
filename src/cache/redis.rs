@@ -62,6 +62,26 @@ impl RedisCache {
     where
         T: Serialize,
     {
+        self.set_json_ttl(key, value, self.ttl_seconds).await
+    }
+
+    /// Reads a per-tenant namespace counter (0 when never invalidated).
+    pub async fn counter(&self, key: &str) -> redis::RedisResult<u64> {
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let value: Option<u64> = redis::cmd("GET").arg(key).query_async(&mut conn).await?;
+        Ok(value.unwrap_or(0))
+    }
+
+    /// Atomically increments a counter and returns the new value.
+    pub async fn increment(&self, key: &str) -> redis::RedisResult<u64> {
+        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        redis::cmd("INCR").arg(key).query_async(&mut conn).await
+    }
+
+    pub async fn set_json_ttl<T>(&self, key: &str, value: &T, ttl_seconds: u64) -> redis::RedisResult<()>
+    where
+        T: Serialize,
+    {
         let payload = serde_json::to_string(value).map_err(|error| {
             redis::RedisError::from((
                 redis::ErrorKind::TypeError,
@@ -75,7 +95,7 @@ impl RedisCache {
             .arg(key)
             .arg(payload)
             .arg("EX")
-            .arg(self.ttl_seconds)
+            .arg(ttl_seconds)
             .query_async(&mut conn)
             .await?;
 

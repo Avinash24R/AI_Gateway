@@ -13,7 +13,11 @@ use uuid::Uuid;
 
 use crate::{
     budget::BudgetStatus,
-    cache::{build_cache_key, semantic},
+    cache::{
+        build_cache_key,
+        policy::{CacheContext, CachePolicy, Eligibility},
+        semantic,
+    },
     db::repository::{ChatRepository, NewChatRequest},
     errors::app_error::AppErrorKind,
     models::chat::{
@@ -67,6 +71,8 @@ pub struct CompletionOutcome {
     pub cost_usd: f64,
     pub baseline_cost_usd: f64,
     pub similarity: Option<f32>,
+    /// TIRAC classification (`cacheable`, `exact_only`, `non_cacheable`); `None` in basic mode.
+    pub eligibility: Option<&'static str>,
 }
 
 impl CompletionOutcome {
@@ -83,6 +89,7 @@ struct Recorder<'a> {
     requested_model: String,
     origin: Origin,
     start: Instant,
+    eligibility: Option<&'static str>,
 }
 
 impl Recorder<'_> {
@@ -96,6 +103,7 @@ impl Recorder<'_> {
             requested_model: Some(self.requested_model.clone()),
             route: route.to_string(),
             origin: self.origin.as_str().to_string(),
+            cache_eligibility: self.eligibility.map(str::to_string),
             ..NewChatRequest::default()
         }
     }
@@ -151,6 +159,7 @@ impl Recorder<'_> {
             cost_usd: 0.0,
             baseline_cost_usd: baseline,
             similarity,
+            eligibility: self.eligibility,
         }
     }
 }
@@ -216,12 +225,107 @@ pub async fn run_completion(
     req: ChatCompletionRequest,
     origin: Origin,
 ) -> Result<CompletionOutcome, AppErrorKind> {
+    run_completion_with(state, client_id, request_id, req, origin, &CacheContext::default()).await
+}
+
+/// What the cache policy decided for one request.
+struct CachePlan {
+    cache_key: String,
+    semantic_ctx: Option<String>,
+    cacheable: bool,
+    eligibility: Option<&'static str>,
+    /// Extra similarity floor for this category (the configured one still applies).
+    semantic_threshold: f32,
+    /// Shorter lifetime for risky categories.
+    ttl_override: Option<u64>,
+}
+
+async fn plan_cache(
+    state: &AppState,
+    client_id: &str,
+    req: &ChatCompletionRequest,
+    ctx: &CacheContext,
+) -> Result<CachePlan, AppErrorKind> {
+    let streaming = req.stream;
+    match &state.policy {
+        CachePolicy::Basic => Ok(CachePlan {
+            cache_key: build_cache_key(client_id, req).map_err(|_| AppErrorKind::InvalidJson)?,
+            semantic_ctx: if !streaming && state.semantic.is_some() {
+                semantic::context_key(client_id, req)
+            } else {
+                None
+            },
+            cacheable: !streaming,
+            eligibility: None,
+            semantic_threshold: 0.0,
+            ttl_override: None,
+        }),
+        CachePolicy::Tirac(policy) => {
+            let decision = policy.classify(req);
+            let blocked = || CachePlan {
+                cache_key: String::new(),
+                semantic_ctx: None,
+                cacheable: false,
+                eligibility: Some(Eligibility::NonCacheable.as_str()),
+                semantic_threshold: 0.0,
+                ttl_override: None,
+            };
+            if streaming || decision.eligibility == Eligibility::NonCacheable {
+                return Ok(blocked());
+            }
+            // Fail closed: without the tenant namespace nothing is cached.
+            let Some(cache) = &state.cache else { return Ok(blocked()) };
+            let namespace = match cache.counter(&policy.namespace_key(client_id)).await {
+                Ok(namespace) => namespace,
+                Err(err) => {
+                    eprintln!("tirac namespace unavailable, skipping cache: {err}");
+                    return Ok(blocked());
+                }
+            };
+            let cache_key = policy
+                .exact_key(client_id, namespace, ctx, req)
+                .map_err(|_| AppErrorKind::InvalidJson)?;
+            let product = decision.category == "product";
+            let semantic_ctx = (decision.eligibility == Eligibility::Cacheable
+                && state.semantic.is_some())
+            .then(|| policy.semantic_context(client_id, namespace, ctx, req))
+            .flatten();
+            Ok(CachePlan {
+                cache_key,
+                semantic_ctx,
+                cacheable: true,
+                eligibility: Some(decision.eligibility.as_str()),
+                semantic_threshold: if product { policy.product_threshold } else { 0.0 },
+                ttl_override: product.then_some(policy.product_ttl_seconds),
+            })
+        }
+    }
+}
+
+pub async fn run_completion_with(
+    state: &AppState,
+    client_id: &str,
+    request_id: Uuid,
+    req: ChatCompletionRequest,
+    origin: Origin,
+    cache_ctx: &CacheContext,
+) -> Result<CompletionOutcome, AppErrorKind> {
     // 1. Routing. From here on `req.model` is the *resolved* model, so cache
     //    keys are shared between `auto` and explicit requests for that model.
     let requested_model = req.model.clone();
     let mut decision = state.router.route(&req);
     let mut req = req;
     req.model = decision.model.clone();
+
+    let plan = plan_cache(state, client_id, &req, cache_ctx).await?;
+    let CachePlan {
+        cache_key,
+        semantic_ctx,
+        cacheable,
+        eligibility,
+        semantic_threshold,
+        ttl_override,
+    } = plan;
 
     let rec = Recorder {
         state,
@@ -230,10 +334,9 @@ pub async fn run_completion(
         requested_model,
         origin,
         start: Instant::now(),
+        eligibility,
     };
 
-    let cache_key = build_cache_key(client_id, &req).map_err(|_| AppErrorKind::InvalidJson)?;
-    let cacheable = !req.stream;
     let mut pending_token: Option<String> = None;
     let mut embedding: Option<Vec<f32>> = None;
     let mut guard = String::new();
@@ -252,12 +355,6 @@ pub async fn run_completion(
     }
 
     // 3. Semantic cache. Fails open: any embedding/Redis problem just means a miss.
-    let semantic_ctx = if cacheable && state.semantic.is_some() {
-        semantic::context_key(client_id, &req)
-    } else {
-        None
-    };
-
     if let (Some(sem), Some(embedder), Some(ctx), Some(text)) = (
         &state.semantic,
         &state.embedder,
@@ -268,7 +365,10 @@ pub async fn run_completion(
         match embedder.embed(text).await {
             Ok(raw) => match semantic::normalize(raw) {
                 Some(vector) => {
-                    match sem.lookup(ctx, &vector, &guard).await {
+                    match sem
+                        .lookup_with_threshold(ctx, &vector, &guard, semantic_threshold)
+                        .await
+                    {
                         Ok(Some(hit)) => {
                             return Ok(rec
                                 .cache_hit(
@@ -375,16 +475,24 @@ pub async fn run_completion(
                 .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
 
             // 7. Store for next time.
-            if should_cache_response(req.stream, true) {
+            if cacheable && should_cache_response(req.stream, true) {
                 if let Some(cache) = &state.cache {
-                    if let Err(err) = cache.set_json(&cache_key, &body).await {
+                    let written = match ttl_override {
+                        Some(ttl) => cache.set_json_ttl(&cache_key, &body, ttl).await,
+                        None => cache.set_json(&cache_key, &body).await,
+                    };
+                    if let Err(err) = written {
                         eprintln!("cache write failed for key={cache_key}: {err}");
                     }
                 }
                 if let (Some(sem), Some(ctx), Some(vector)) =
                     (&state.semantic, &semantic_ctx, embedding.take())
                 {
-                    if let Err(err) = sem.store(ctx, vector, &guard, &body).await {
+                    let stored = match ttl_override {
+                        Some(ttl) => sem.store_with_ttl(ctx, vector, &guard, &body, ttl).await,
+                        None => sem.store(ctx, vector, &guard, &body).await,
+                    };
+                    if let Err(err) = stored {
                         eprintln!("semantic cache write failed: {err}");
                     }
                 }
@@ -414,6 +522,7 @@ pub async fn run_completion(
                 cost_usd: cost,
                 baseline_cost_usd: baseline,
                 similarity: None,
+                eligibility: rec.eligibility,
             })
         }
         Err(outcome) => {
