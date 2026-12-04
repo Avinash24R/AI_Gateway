@@ -64,6 +64,7 @@ async fn main() {
 
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
         .connect(&database_url)
         .await
         .expect("failed to connect to postgres");

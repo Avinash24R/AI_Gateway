@@ -25,9 +25,14 @@ type HmacSha256 = Hmac<Sha256>;
 
 const MAX_HEADER_VALUE: usize = 128;
 
+/// Never cached: personal, financial or time-dependent. Matched as whole words.
 pub const DEFAULT_NON_CACHEABLE: &str = "my balance,account balance,my order,order status,my account,\
-password,otp,one-time code,ssn,social security,credit card,card number,my salary,my invoice,\
-my appointment,my booking,my refund,right now,today's,current balance";
+password,passcode,otp,one-time code,ssn,social security,credit card,card number,my salary,my invoice,\
+my appointment,my booking,my refund,right now,today's,current balance,last transaction,transaction,\
+transactions,payment,paid,spent,spend,yesterday,last week,this month,my statement,my balance";
+/// First-person words: the answer may depend on who asks, so only exact repeats
+/// are served (never fuzzy matches). Matched as whole words.
+pub const DEFAULT_PERSONAL_TERMS: &str = "my,mine,me,our,ours";
 pub const DEFAULT_EXACT_ONLY: &str = "```,def ,fn ,select ,function ,class ,traceback,exception,import ,#include";
 pub const DEFAULT_PRODUCT_TERMS: &str =
     "price,pricing,in stock,availability,discount,subscription,shipping,plan";
@@ -35,8 +40,14 @@ pub const DEFAULT_PRODUCT_TERMS: &str =
 /// Caller-supplied hints that become part of every key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheContext {
-    /// Authorization scope (e.g. a role). Different scope, different cache.
+    /// Scope of the *verified API key* (set by the gateway, never by the
+    /// caller). Different trusted scope, different cache.
+    pub trusted_scope: String,
+    /// Optional extra partition chosen by the caller (`x-cache-scope`). It can
+    /// only split a tenant's cache further, never merge or widen access.
     pub scope: Option<String>,
+    /// Optional `x-cache-mode`. It can only make caching stricter.
+    pub mode: Option<RequestedMode>,
     /// Version of the knowledge the answer depends on (e.g. a doc revision).
     pub context_version: Option<String>,
 }
@@ -52,6 +63,27 @@ impl CacheContext {
             return Err("x-cache-scope / x-context-version must be 1-128 printable ASCII characters");
         }
         Ok(value.to_string())
+    }
+}
+
+/// What a caller may ask for. Both options only restrict; there is
+/// deliberately no way for a request to widen what the policy allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedMode {
+    /// Exact request/context matches only.
+    ExactOnly,
+    /// Never read or write any cache for this request.
+    Bypass,
+}
+
+impl RequestedMode {
+    pub fn parse(value: &str) -> Result<Option<Self>, &'static str> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tenant_private" | "default" => Ok(None),
+            "exact_only" => Ok(Some(Self::ExactOnly)),
+            "bypass" => Ok(Some(Self::Bypass)),
+            _ => Err("x-cache-mode must be tenant_private, exact_only or bypass"),
+        }
     }
 }
 
@@ -85,6 +117,7 @@ pub struct TiracPolicy {
     secret: Vec<u8>,
     non_cacheable: Vec<String>,
     exact_only: Vec<String>,
+    personal_terms: Vec<String>,
     product_terms: Vec<String>,
     pub product_threshold: f32,
     pub product_ttl_seconds: u64,
@@ -108,6 +141,7 @@ impl TiracPolicy {
         secret: &str,
         non_cacheable: &str,
         exact_only: &str,
+        personal_terms: &str,
         product_terms: &str,
         product_threshold: f32,
         product_ttl_seconds: u64,
@@ -129,42 +163,81 @@ impl TiracPolicy {
             secret: secret.as_bytes().to_vec(),
             non_cacheable: split_terms(non_cacheable),
             exact_only: split_terms(exact_only),
+            personal_terms: split_terms(personal_terms),
             product_terms: split_terms(product_terms),
             product_threshold,
             product_ttl_seconds,
         })
     }
 
-    /// Deterministic, order-of-severity classification of the whole conversation.
-    pub fn classify(&self, request: &ChatCompletionRequest) -> Decision {
-        let text: String = request
+    /// Deterministic classification of the whole conversation, most severe
+    /// rule first. When in doubt the answer is the more restrictive one. A
+    /// caller-requested mode can only tighten the result.
+    pub fn classify(
+        &self,
+        request: &ChatCompletionRequest,
+        requested: Option<RequestedMode>,
+    ) -> Decision {
+        let decision = self.classify_text(request);
+        match (requested, decision.eligibility) {
+            (Some(RequestedMode::Bypass), _) => Decision {
+                eligibility: Eligibility::NonCacheable,
+                category: "request_mode",
+                reason: Some("x-cache-mode: bypass".to_string()),
+            },
+            (Some(RequestedMode::ExactOnly), Eligibility::Cacheable) => Decision {
+                eligibility: Eligibility::ExactOnly,
+                category: "request_mode",
+                reason: Some("x-cache-mode: exact_only".to_string()),
+            },
+            _ => decision,
+        }
+    }
+
+    fn classify_text(&self, request: &ChatCompletionRequest) -> Decision {
+        let raw: String = request
             .messages
             .iter()
             .map(|m| m.content.to_lowercase())
             .collect::<Vec<_>>()
             .join("\n");
+        let words = normalize_words(&raw);
 
-        if let Some(term) = self.non_cacheable.iter().find(|t| text.contains(t.as_str())) {
+        if let Some(term) = self.non_cacheable.iter().find(|t| has_word_term(&words, t)) {
             return Decision {
                 eligibility: Eligibility::NonCacheable,
                 category: "sensitive",
                 reason: Some(term.clone()),
             };
         }
-        if let Some(term) = self.exact_only.iter().find(|t| text.contains(t.as_str())) {
+        if let Some(term) = self.exact_only.iter().find(|t| raw.contains(t.as_str())) {
             return Decision {
                 eligibility: Eligibility::ExactOnly,
                 category: "code",
                 reason: Some(term.clone()),
             };
         }
+        if let Some(term) = self.personal_terms.iter().find(|t| has_word_term(&words, t)) {
+            return Decision {
+                eligibility: Eligibility::ExactOnly,
+                category: "personal",
+                reason: Some(term.clone()),
+            };
+        }
+        if has_long_number(&raw) {
+            return Decision {
+                eligibility: Eligibility::ExactOnly,
+                category: "identifier",
+                reason: Some("4+ digit number".to_string()),
+            };
+        }
         let last = request
             .messages
             .last()
             .filter(|m| m.role == ChatRole::User)
-            .map(|m| m.content.to_lowercase())
+            .map(|m| normalize_words(&m.content.to_lowercase()))
             .unwrap_or_default();
-        if let Some(term) = self.product_terms.iter().find(|t| last.contains(t.as_str())) {
+        if let Some(term) = self.product_terms.iter().find(|t| has_word_term(&last, t)) {
             return Decision {
                 eligibility: Eligibility::Cacheable,
                 category: "product",
@@ -204,6 +277,7 @@ impl TiracPolicy {
             "tirac-exact",
             tenant,
             namespace,
+            &ctx.trusted_scope,
             &ctx.scope,
             &ctx.context_version,
             &request.model,
@@ -221,13 +295,17 @@ impl TiracPolicy {
         namespace: u64,
         ctx: &CacheContext,
         request: &ChatCompletionRequest,
+        embedding_model: &str,
     ) -> Option<String> {
         crate::cache::semantic::query_text(request)?;
+        // The embedding model is part of the key: vectors from different models are not comparable.
         let history = &request.messages[..request.messages.len() - 1];
         let payload = serde_json::to_vec(&(
             "tirac-sem",
             tenant,
             namespace,
+            embedding_model,
+            &ctx.trusted_scope,
             &ctx.scope,
             &ctx.context_version,
             &request.model,
@@ -238,6 +316,32 @@ impl TiracPolicy {
         .ok()?;
         Some(format!("sem:idx:{}", self.mac(&payload)))
     }
+}
+
+/// Lower-cased text reduced to words separated by single spaces, padded with
+/// a space on both sides so `" term "` matches whole words only.
+fn normalize_words(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
+        .collect();
+    format!(" {} ", cleaned.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn has_word_term(normalized: &str, term: &str) -> bool {
+    let term = normalize_words(term);
+    term.trim().len() > 0 && normalized.contains(&term)
+}
+
+fn has_long_number(text: &str) -> bool {
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c.is_ascii_digit() { run + 1 } else { 0 };
+        if run >= 4 {
+            return true;
+        }
+    }
+    false
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -254,11 +358,18 @@ mod tests {
             "unit-test-secret-0123456789",
             DEFAULT_NON_CACHEABLE,
             DEFAULT_EXACT_ONLY,
+            DEFAULT_PERSONAL_TERMS,
             DEFAULT_PRODUCT_TERMS,
             0.97,
             900,
         )
         .unwrap()
+    }
+
+    impl TiracPolicy {
+        fn classify_for_test(&self, r: &ChatCompletionRequest) -> Decision {
+            self.classify(r, None)
+        }
     }
 
     fn req(text: &str) -> ChatCompletionRequest {
@@ -277,18 +388,18 @@ mod tests {
     #[test]
     fn classifies_by_risk() {
         let p = policy();
-        assert_eq!(p.classify(&req("What is my balance?")).eligibility, Eligibility::NonCacheable);
+        assert_eq!(p.classify_for_test(&req("What is my balance?")).eligibility, Eligibility::NonCacheable);
         assert_eq!(
-            p.classify(&req("What is my account balance please")).eligibility,
+            p.classify_for_test(&req("What is my account balance please")).eligibility,
             Eligibility::NonCacheable
         );
         assert_eq!(
-            p.classify(&req("Explain this: ```let x = 1;```")).eligibility,
+            p.classify_for_test(&req("Explain this: ```let x = 1;```")).eligibility,
             Eligibility::ExactOnly
         );
-        let product = p.classify(&req("What is the pricing for the team tier?"));
+        let product = p.classify_for_test(&req("What is the pricing for the team tier?"));
         assert_eq!((product.eligibility, product.category), (Eligibility::Cacheable, "product"));
-        assert_eq!(p.classify(&req("How do I reset a router?")).category, "general");
+        assert_eq!(p.classify_for_test(&req("How do I reset a router?")).category, "general");
     }
 
     #[test]
@@ -299,9 +410,9 @@ mod tests {
             0,
             ChatMessageRequest { role: ChatRole::System, content: "User password is x".into() },
         );
-        assert_eq!(p.classify(&r).eligibility, Eligibility::NonCacheable);
+        assert_eq!(p.classify_for_test(&r).eligibility, Eligibility::NonCacheable);
         assert_eq!(
-            p.classify(&req("my order ```code```")).eligibility,
+            p.classify_for_test(&req("my order ```code```")).eligibility,
             Eligibility::NonCacheable
         );
     }
@@ -327,7 +438,7 @@ mod tests {
     #[test]
     fn different_secret_gives_different_keys_and_tenant_is_hidden() {
         let a = policy();
-        let b = TiracPolicy::new("another-secret-9876543210", "", "", "", 0.97, 900).unwrap();
+        let b = TiracPolicy::new("another-secret-9876543210", "", "", "", "", 0.97, 900).unwrap();
         let r = req("How do I reset a router?");
         let c = CacheContext::default();
         assert_ne!(a.exact_key("t", 0, &c, &r).unwrap(), b.exact_key("t", 0, &c, &r).unwrap());
@@ -336,10 +447,10 @@ mod tests {
 
     #[test]
     fn weak_secret_and_bad_values_are_rejected() {
-        assert!(TiracPolicy::new("change-me-please-now-0000", "", "", "", 0.97, 900).is_err());
-        assert!(TiracPolicy::new("short", "", "", "", 0.97, 900).is_err());
-        assert!(TiracPolicy::new("unit-test-secret-0123456789", "", "", "", 0.2, 900).is_err());
-        assert!(TiracPolicy::new("unit-test-secret-0123456789", "", "", "", 0.97, 0).is_err());
+        assert!(TiracPolicy::new("change-me-please-now-0000", "", "", "", "", 0.97, 900).is_err());
+        assert!(TiracPolicy::new("short", "", "", "", "", 0.97, 900).is_err());
+        assert!(TiracPolicy::new("unit-test-secret-0123456789", "", "", "", "", 0.2, 900).is_err());
+        assert!(TiracPolicy::new("unit-test-secret-0123456789", "", "", "", "", 0.97, 0).is_err());
     }
 
     #[test]
@@ -348,5 +459,68 @@ mod tests {
         assert!(CacheContext::sanitize("").is_err());
         assert!(CacheContext::sanitize("bad\nvalue").is_err());
         assert!(CacheContext::sanitize(&"x".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn personal_and_identifier_requests_are_exact_only() {
+        let p = policy();
+        let personal = p.classify_for_test(&req("how do I change my router name"));
+        assert_eq!((personal.eligibility, personal.category), (Eligibility::ExactOnly, "personal"));
+        let ident = p.classify_for_test(&req("what is the status of ticket 90210 in the queue"));
+        assert_eq!((ident.eligibility, ident.category), (Eligibility::ExactOnly, "identifier"));
+        let vague = p.classify_for_test(&req("what is the balance of account 9281"));
+        assert_ne!(vague.eligibility, Eligibility::Cacheable);
+    }
+
+    #[test]
+    fn typical_sensitive_phrasings_are_blocked() {
+        let p = policy();
+        for text in [
+            "Show my last transaction please",
+            "How much did I spend yesterday on food",
+            "Has my payment been processed yet",
+        ] {
+            assert_eq!(p.classify_for_test(&req(text)).eligibility, Eligibility::NonCacheable, "{text}");
+        }
+    }
+
+    #[test]
+    fn terms_match_whole_words_only() {
+        let p = policy();
+        // "otp" inside "footpath" and "me" inside "some" must not trigger.
+        let r = p.classify_for_test(&req("what is the best footpath width for some parks"));
+        assert_eq!((r.eligibility, r.category), (Eligibility::Cacheable, "general"));
+    }
+
+    #[test]
+    fn requested_mode_can_only_restrict() {
+        let p = policy();
+        let general = req("how do i reset the home router");
+        assert_eq!(p.classify(&general, None).eligibility, Eligibility::Cacheable);
+        assert_eq!(p.classify(&general, Some(RequestedMode::ExactOnly)).eligibility, Eligibility::ExactOnly);
+        assert_eq!(p.classify(&general, Some(RequestedMode::Bypass)).eligibility, Eligibility::NonCacheable);
+        // A sensitive request stays blocked whatever the caller asks for.
+        let sensitive = req("what is my account balance");
+        assert_eq!(p.classify(&sensitive, Some(RequestedMode::ExactOnly)).eligibility, Eligibility::NonCacheable);
+        assert_eq!(RequestedMode::parse("bypass"), Ok(Some(RequestedMode::Bypass)));
+        assert_eq!(RequestedMode::parse("tenant_private"), Ok(None));
+        assert!(RequestedMode::parse("public_shared").is_err());
+    }
+
+    #[test]
+    fn trusted_scope_and_embedding_model_are_part_of_the_keys() {
+        let p = policy();
+        let r = req("how do i reset the home router");
+        let user = CacheContext { trusted_scope: "role.user".into(), ..Default::default() };
+        let admin = CacheContext { trusted_scope: "role.admin".into(), ..Default::default() };
+        assert_ne!(p.exact_key("t", 0, &user, &r).unwrap(), p.exact_key("t", 0, &admin, &r).unwrap());
+        assert_ne!(
+            p.semantic_context("t", 0, &user, &r, "m1").unwrap(),
+            p.semantic_context("t", 0, &admin, &r, "m1").unwrap()
+        );
+        assert_ne!(
+            p.semantic_context("t", 0, &user, &r, "m1").unwrap(),
+            p.semantic_context("t", 0, &user, &r, "m2").unwrap()
+        );
     }
 }

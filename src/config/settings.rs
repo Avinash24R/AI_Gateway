@@ -38,28 +38,24 @@ pub const DEFAULT_CLIENT_ID: &str = "default-client";
 const PLACEHOLDER_KEY: &str = "replace-with-a-long-random-secret";
 const MIN_SECRET_LEN: usize = 16;
 
-/// Returns true for empty, short, or clearly placeholder secrets.
-///
-/// This is shared by API-key and HMAC-secret validation so all configuration
-/// paths enforce the same baseline strength requirements.
-pub fn is_weak_secret(secret: &str) -> bool {
-    let secret = secret.trim();
-    if secret.is_empty() || secret.len() < MIN_SECRET_LEN {
-        return true;
-    }
-
-    let lower = secret.to_lowercase();
-    secret == PLACEHOLDER_KEY
-        || lower.contains("change-me")
-        || lower.contains("replace-with")
-        || lower.contains("placeholder")
-        || lower.contains("example-secret")
-}
-
 #[derive(Clone, Debug)]
 pub struct ClientCredential {
     pub client_id: String,
     pub api_key: String,
+    /// Trusted authorization scope of this key. It is part of every TIRAC
+    /// cache key, so keys with different scopes never share cached answers.
+    pub scope: String,
+}
+
+pub const DEFAULT_SCOPE: &str = "default";
+
+/// Client ids, tenant names and scopes end up in Redis keys and SQL rows.
+pub fn is_valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +82,7 @@ impl AppSettings {
             clients: vec![ClientCredential {
                 client_id: DEFAULT_CLIENT_ID.to_string(),
                 api_key: trimmed.to_string(),
+                scope: DEFAULT_SCOPE.to_string(),
             }],
             admin_api_key: None,
         }
@@ -114,6 +111,7 @@ impl AppSettings {
                 clients.push(ClientCredential {
                     client_id: DEFAULT_CLIENT_ID.to_string(),
                     api_key: key.clone(),
+                    scope: DEFAULT_SCOPE.to_string(),
                 });
             }
         }
@@ -130,13 +128,12 @@ impl AppSettings {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
-        let weak = is_weak_secret;
-
         if !allow_insecure {
+            let weak = |secret: &str| is_weak_secret(secret);
             for client in &clients {
                 if weak(&client.api_key) {
                     return Err(format!(
-                        "API key for client '{}' is weak; \
+                        "API key for client '{}' is a placeholder or shorter than {MIN_SECRET_LEN} characters; \
                          generate one with `openssl rand -hex 32` (or set ALLOW_INSECURE_DEV_KEY=true for local dev only)",
                         client.client_id
                     ));
@@ -166,26 +163,40 @@ impl AppSettings {
     }
 }
 
-/// Parses `client:key,client:key`. Client ids are restricted to a safe
-/// character set because they end up in Redis keys and SQL rows.
+/// Placeholders copied from the example files must never reach production,
+/// even when they are long enough to pass a length check.
+pub fn is_weak_secret(secret: &str) -> bool {
+    let lowered = secret.to_lowercase();
+    secret.len() < MIN_SECRET_LEN
+        || lowered == PLACEHOLDER_KEY
+        || lowered.contains("change-me")
+        || lowered.contains("changeme")
+        || lowered.contains("replace-with")
+}
+
+/// Parses `client:key[:scope],client:key[:scope]`. Identifiers are restricted
+/// to a safe character set because they end up in Redis keys and SQL rows, so
+/// API keys themselves must not contain ':' or ','.
 pub fn parse_client_keys(spec: &str) -> Result<Vec<ClientCredential>, String> {
     let mut clients: Vec<ClientCredential> = Vec::new();
 
     for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let (client_id, api_key) = entry
-            .split_once(':')
-            .ok_or_else(|| format!("GATEWAY_API_KEYS entry '{entry}' must look like client:key"))?;
-        let client_id = client_id.trim();
-        let api_key = api_key.trim();
+        let mut parts = entry.splitn(3, ':');
+        let client_id = parts.next().unwrap_or("").trim();
+        let api_key = parts
+            .next()
+            .ok_or_else(|| format!("GATEWAY_API_KEYS entry '{entry}' must look like client:key[:scope]"))?
+            .trim();
+        let scope = parts.next().map(str::trim).unwrap_or(DEFAULT_SCOPE);
 
-        if client_id.is_empty()
-            || client_id.len() > 64
-            || !client_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !is_valid_identifier(client_id) {
             return Err(format!(
-                "client id '{client_id}' must be 1-64 characters of letters, digits, '-' or '_'"
+                "client id '{client_id}' must be 1-64 characters of letters, digits, '-', '_' or '.'"
+            ));
+        }
+        if !is_valid_identifier(scope) {
+            return Err(format!(
+                "scope '{scope}' of client '{client_id}' must be 1-64 characters of letters, digits, '-', '_' or '.'"
             ));
         }
         if api_key.is_empty() {
@@ -201,6 +212,7 @@ pub fn parse_client_keys(spec: &str) -> Result<Vec<ClientCredential>, String> {
         clients.push(ClientCredential {
             client_id: client_id.to_string(),
             api_key: api_key.to_string(),
+            scope: scope.to_string(),
         });
     }
 
@@ -226,6 +238,23 @@ mod tests {
         assert!(parse_client_keys("bad id:k1").is_err());
         assert!(parse_client_keys("nocolon").is_err());
         assert!(parse_client_keys("acme:").is_err());
+        assert!(parse_client_keys("acme:k1:bad scope").is_err());
+    }
+
+    #[test]
+    fn scope_is_optional_and_parsed() {
+        let clients = parse_client_keys("acme:key-one:role.admin, beta:key-two").unwrap();
+        assert_eq!(clients[0].scope, "role.admin");
+        assert_eq!(clients[1].scope, DEFAULT_SCOPE);
+    }
+
+    #[test]
+    fn example_placeholders_are_weak_even_when_long() {
+        assert!(is_weak_secret("short"));
+        assert!(is_weak_secret("change-me-long-random"));
+        assert!(is_weak_secret("replace-with-a-long-random-secret"));
+        assert!(is_weak_secret("My-ChangeMe-Secret-0123456789"));
+        assert!(!is_weak_secret("9f2c1b7ad4e84c0f8a3b5d6e7f001122"));
     }
 
     #[test]
@@ -234,14 +263,5 @@ mod tests {
         assert_eq!(settings.clients.len(), 1);
         assert_eq!(settings.clients[0].client_id, DEFAULT_CLIENT_ID);
         assert_eq!(settings.gateway_api_key, "secret-value");
-    }
-
-    #[test]
-    fn weak_secret_validation_covers_placeholders() {
-        assert!(is_weak_secret(""));
-        assert!(is_weak_secret("short"));
-        assert!(is_weak_secret("replace-with-a-long-random-secret"));
-        assert!(is_weak_secret("change-me-please-now-0000"));
-        assert!(!is_weak_secret("unit-test-secret-0123456789"));
     }
 }

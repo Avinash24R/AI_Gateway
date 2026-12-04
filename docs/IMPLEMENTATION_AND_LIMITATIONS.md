@@ -42,7 +42,7 @@ auth → rate limit → ① route model → ② exact cache → ③ semantic cac
 
 ## 3. How it was verified
 
-* **113 automated tests** (43 original + 70 new, including adversarial TIRAC isolation tests: cross-tenant identical and similar misses, scope / context-version / model / namespace changes, sensitive and code requests, stricter product threshold, fail-closed, spoofed `tenant_id` rejected, revoked key 401), stable over repeated parallel runs, passing with no `.env`
+* **130 automated tests** (43 original + 87 new, including adversarial TIRAC isolation tests: cross-tenant identical and similar misses, scope / context-version / model / namespace changes, sensitive and code requests, stricter product threshold, fail-closed, spoofed `tenant_id` rejected, revoked key 401), stable over repeated parallel runs, passing with no `.env`
   (as CI would run them). They use a real Postgres and Redis.
 * **End-to-end tests with a fake model server** that records which model was called. They prove: simple
   prompts go to the small model and hard ones to the large; escalation when the small model is missing;
@@ -94,8 +94,8 @@ Oracle's console/firewall steps, and Ollama model downloads.
   feedback and tune per category offline.
 * Invalidation is per tenant, not per document; callers must send `x-context-version` to separate knowledge
   revisions. Orphaned entries are removed by TTL, not immediately.
-* The `x-cache-scope` value is supplied by the caller. The gateway keeps scopes apart but does not decide
-  whether a caller *may* claim a scope.
+* `x-cache-scope` is caller-supplied but can only split a tenant's cache further; the authorization scope that
+  protects data is the one attached to the verified API key (see `docs/SECURITY_HARDENING_AND_COST_IMPACT.md`).
 
 **Evidence and measurement**
 * All savings figures use **notional prices** (defaults are illustrative) and a **mock** model. They show

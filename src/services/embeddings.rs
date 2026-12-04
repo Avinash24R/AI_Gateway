@@ -24,6 +24,11 @@ struct EmbedResponse {
 }
 
 impl Embedder {
+    /// Name of the embedding model. Part of the semantic cache key.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(2))

@@ -105,11 +105,32 @@ Wait until `ping <name>` shows the VM's IP.
 ```bash
 git clone https://github.com/Avinash24R/AI_Gateway.git && cd AI_Gateway/deploy
 cp .env.prod.example .env
-nano .env        # set DOMAIN, POSTGRES_PASSWORD, GATEWAY_API_KEYS, GATEWAY_ADMIN_KEY, models
+nano .env        # set DOMAIN, POSTGRES_PASSWORD, GATEWAY_API_KEYS, GATEWAY_ADMIN_KEY,
+                 # CACHE_KEY_HMAC_SECRET, models
 ```
 
-Generate every secret with `openssl rand -hex 32`. The gateway **refuses to start** with a short or
-placeholder key. `.env` is git-ignored; never commit it.
+**Safe caching (TIRAC) is on by default in production.** `deploy/docker-compose.prod.yml` sets
+`APP_ENV=production` and `CACHE_POLICY=tirac`, and it will not even start until `CACHE_KEY_HMAC_SECRET` is set:
+
+```bash
+echo "CACHE_KEY_HMAC_SECRET=$(openssl rand -hex 32)" >> .env     # or paste it with nano
+```
+
+Guard rails you can rely on (each one stops the gateway at start-up with a message in
+`docker compose logs gateway`, instead of silently running a weaker setup):
+
+* `APP_ENV=production` with `CACHE_POLICY` unset -> refused. `CACHE_POLICY=basic` in production -> refused unless
+  you also set `ALLOW_BASIC_CACHE_IN_PRODUCTION=true`.
+* Missing, short or placeholder `CACHE_KEY_HMAC_SECRET` -> refused. `tirac` needs `CACHE_ENABLED=true` (set in the compose file).
+* `PENDING_LOCK_TTL_SECONDS` below 125 -> refused (the in-flight lock must outlive the longest inference).
+* Keep `CACHE_KEY_HMAC_SECRET` stable. Changing it is a safe way to empty every cache at once, but do not rotate it casually.
+
+After deploying, a chat response carries `x-gateway-cache-eligibility`, and `POST /v1/cache/invalidate`
+(with the client's key) empties that one client's cache.
+
+Generate every secret with `openssl rand -hex 32`. The gateway **refuses to start** with a key that is shorter
+than 16 characters or contains `change-me` / `replace-with`, so the example values cannot go live by accident
+(`docker compose logs gateway` shows the reason). `.env` is git-ignored; never commit it.
 
 ```bash
 docker compose -f docker-compose.prod.yml --profile with-ollama up -d     # A1: gateway + models
@@ -123,6 +144,16 @@ docker compose -f docker-compose.prod.yml exec ollama ollama pull qwen2.5:1.5b
 ```
 
 ## 7. Verify
+
+Fastest way: run the bundled smoke test. It checks health, that keys are required, a real chat call, the
+cache, the usage endpoint, that the admin report is **not** public, and the TLS certificate, and prints a
+hint for each failure:
+
+```bash
+./smoke-test.sh https://<your-hostname> <a-key-from-GATEWAY_API_KEYS>
+```
+
+Or by hand:
 
 ```bash
 curl https://<your-hostname>/health
@@ -150,9 +181,33 @@ curl -s localhost:3421/v1/admin/usage -H "Authorization: Bearer <GATEWAY_ADMIN_K
 | Update | `docker compose -f docker-compose.prod.yml pull && docker compose -f docker-compose.prod.yml up -d` |
 | Memory per container | `docker stats --no-stream` |
 | Backup the database | `docker compose -f docker-compose.prod.yml exec postgres pg_dump -U rust_ai rust_ai > backup.sql` |
-| Add a client | append `name:<new-key>` to `GATEWAY_API_KEYS`, then `up -d` |
+| Add a fixed client | append `name:<new-key>[:scope]` to `GATEWAY_API_KEYS`, then `up -d` |
+| Issue / revoke a runtime key | see step 9 (no restart needed) |
 
-## 9. Before you share the URL
+## 9. Issue and revoke customer keys (no restart)
+
+Besides the fixed keys in `.env`, the gateway keeps **hashed, revocable keys in Postgres** (tables `tenants` and
+`api_keys`). Only the SHA-256 hash is stored, so a database leak does not leak usable keys; revocation takes effect
+on the very next request. The admin API is intentionally blocked on the public hostname, so run these **on the
+server** (or through the SSH tunnel from step 7):
+
+```bash
+ADMIN=<GATEWAY_ADMIN_KEY>
+# create a key for a customer (tenant is created on first use; scope is the key's authorization scope)
+curl -s -X POST http://127.0.0.1:3421/v1/admin/keys -H "Authorization: Bearer $ADMIN" \
+  -H "Content-Type: application/json" -d '{"tenant":"acme","scope":"role.user"}'
+# -> {"key_id":"...","api_key":"gw_...","scope":"role.user",...}   copy api_key now: it is shown once
+
+# revoke it
+curl -s -X POST http://127.0.0.1:3421/v1/admin/keys/<key_id>/revoke -H "Authorization: Bearer $ADMIN"
+```
+
+Rules worth knowing: keys with **different scopes never share cached answers**, even for the same tenant, so give
+a customer's admins and ordinary users different scopes. A tenant name cannot reuse a client name from
+`GATEWAY_API_KEYS`. If Postgres is down, requests are rejected with 503 (authentication fails closed), while a
+Redis outage only disables caching (requests still reach the model).
+
+## 10. Before you share the URL
 
 * **A public URL is not an open API.** Every call needs a key. Do not publish a key in the README; give a
   recruiter their own client key (`recruiter1:<key>`) and keep `DAILY_TOKEN_BUDGET` small so a leaked key
@@ -161,6 +216,37 @@ curl -s localhost:3421/v1/admin/usage -H "Authorization: Bearer <GATEWAY_ADMIN_K
 * Oracle has reclaimed idle Always Free instances in the past; check the current terms and keep the demo
   lightly used or monitored.
 * Rotate a key by changing it in `.env` and running `up -d`.
+
+## 11. Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| `curl` to the hostname times out | Port 80/443 open in only one of the two firewalls. Check the VCN security list **and** the VM's iptables (step 3) |
+| Browser says certificate error, `logs caddy` shows ACME failures | DNS doesn't point at the VM yet, or port 80 is blocked (Let's Encrypt needs it). Fix DNS/firewall, then `docker compose restart caddy` |
+| `502` from the public URL | Proxy is up, gateway isn't: `docker compose ps`, `docker compose logs gateway` |
+| Gateway restarts in a loop, log says "API key ... placeholder or shorter than 16" | You left an example secret in `.env`. Generate real ones with `openssl rand -hex 32` |
+| `exec format error` in `docker compose logs` | Image architecture doesn't match the VM. The workflow publishes amd64 + arm64; make sure it finished and pull again |
+| `pull access denied` / `unauthorized` for the image | GHCR package is still private: make it public, or `docker login ghcr.io` |
+| Chat returns `404 model_unavailable` | Model not downloaded: `docker compose exec ollama ollama pull <model>` for both router models |
+| Chat returns `502/504` | Gateway can't reach the model server: check `OLLAMA_BASE_URL`; first request after idle can be slow while the model loads |
+| `429 rate_limited` | Per-client burst limit (30 requests, refilling 0.5/s by default). Adjust `RATE_LIMIT_*` |
+| `429 budget_exceeded` | Daily token budget used up; resets at 00:00 UTC. Cache hits still work |
+| Gateway exits at start: `requires CACHE_POLICY`, `CACHE_KEY_HMAC_SECRET must be at least 16...`, `PENDING_LOCK_TTL_SECONDS ... must be at least 125` | Deliberate guard rails (step 6). Set the named variable; do not weaken them |
+| `docker compose up` stops with `required variable CACHE_KEY_HMAC_SECRET is missing` | Add `CACHE_KEY_HMAC_SECRET=$(openssl rand -hex 32)` to `.env` |
+| `503 auth_unavailable` | Postgres is unreachable (authentication fails closed). `docker compose ps`, `logs postgres` |
+| `401` for a `gw_...` key that worked yesterday | The key was revoked (step 9), or the tenant name now clashes with a client in `GATEWAY_API_KEYS` |
+| Containers killed (`OOMKilled`) | Model too large for the VM. Use a smaller model or the Arm instance; check `docker stats` |
+
+## 12. What has and hasn't been verified
+
+Checked with real tools before this guide was finalised (details in `docs/DEPLOYMENT_TEST_REPORT.md`): both
+compose files, the workflows (`actionlint` + GitHub's schema), the Caddyfile (Caddy `validate`), the gateway running
+with the exact environment the compose file produces behind real Caddy, the Dockerfile's build steps, the CI
+test run on an empty database (130 tests), the smoke test, graceful shutdown, the production start-up refusals, and
+creating, using and revoking a database key through the real stack.
+
+**Not** verifiable without your accounts and machines, so expect to confirm them on the first run: pulling the
+published image, the arm64 build, certificate issuance, Oracle's console/firewall steps, and Ollama model downloads.
 
 ## Sources
 

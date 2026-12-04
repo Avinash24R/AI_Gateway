@@ -22,16 +22,34 @@ impl RedisCache {
         ttl_seconds: u64,
         pending_lock_ttl_seconds: u64,
     ) -> Self {
-        assert!(ttl_seconds > 0, "cache TTL must be greater than zero");
-        assert!(
-            pending_lock_ttl_seconds > 0,
-            "pending lock TTL must be greater than zero"
-        );
+        // Configuration is validated by `try_new` (used at startup); this
+        // constructor never panics and clamps to a usable minimum instead.
         Self {
             client,
-            ttl_seconds,
-            pending_lock_ttl_seconds,
+            ttl_seconds: ttl_seconds.max(1),
+            pending_lock_ttl_seconds: pending_lock_ttl_seconds.max(1),
         }
+    }
+
+    /// Validating constructor used when reading configuration.
+    pub fn try_new(
+        client: redis::Client,
+        ttl_seconds: u64,
+        pending_lock_ttl_seconds: u64,
+        min_pending_lock_ttl_seconds: u64,
+    ) -> Result<Self, String> {
+        if ttl_seconds == 0 {
+            return Err("CACHE_TTL_SECONDS must be greater than zero".to_string());
+        }
+        if pending_lock_ttl_seconds < min_pending_lock_ttl_seconds {
+            return Err(format!(
+                "PENDING_LOCK_TTL_SECONDS ({pending_lock_ttl_seconds}) must be at least \
+                 {min_pending_lock_ttl_seconds}: the lock has to outlive the longest inference \
+                 (upstream deadline, plus one escalation), otherwise a second identical request \
+                 can start a duplicate, paid inference"
+            ));
+        }
+        Ok(Self::new_with_pending_ttl(client, ttl_seconds, pending_lock_ttl_seconds))
     }
 
     pub async fn get_json<T>(&self, key: &str) -> redis::RedisResult<Option<T>>
@@ -45,15 +63,17 @@ impl RedisCache {
             .await?;
 
         match raw {
-            Some(value) => serde_json::from_str(&value)
-                .map(Some)
-                .map_err(|error| {
-                    redis::RedisError::from((
-                        redis::ErrorKind::TypeError,
-                        "cached JSON could not be deserialized",
-                        error.to_string(),
-                    ))
-                }),
+            Some(value) => match serde_json::from_str(&value) {
+                Ok(parsed) => Ok(Some(parsed)),
+                Err(error) => {
+                    // A corrupt entry is a miss, never an application error.
+                    // Remove it so it is rewritten with a fresh answer.
+                    eprintln!("corrupt cache entry for key={key} ignored: {error}");
+                    let _: redis::RedisResult<usize> =
+                        redis::cmd("DEL").arg(key).query_async(&mut conn).await;
+                    Ok(None)
+                }
+            },
             None => Ok(None),
         }
     }

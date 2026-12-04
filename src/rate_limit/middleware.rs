@@ -130,6 +130,8 @@ mod tests {
             .uri("/test")
             .extension(AuthenticatedClient {
                 client_id: "user-1".to_string(),
+                scope: "default".to_string(),
+                key_id: None,
             })
             .body(Body::empty())
             .unwrap();
@@ -250,6 +252,8 @@ mod tests {
             .uri("/guarded")
             .extension(AuthenticatedClient {
                 client_id: "user-1".to_string(),
+                scope: "default".to_string(),
+                key_id: None,
             })
             .body(Body::empty())
             .unwrap();

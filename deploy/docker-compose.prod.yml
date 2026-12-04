@@ -45,8 +45,11 @@ services:
       SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-minilm}
       BATCH_WORKERS: ${BATCH_WORKERS:-1}
-      CACHE_POLICY: ${CACHE_POLICY:-basic}
-      CACHE_KEY_HMAC_SECRET: ${CACHE_KEY_HMAC_SECRET:-}
+      # Production must pick its cache policy on purpose; tirac is the default here.
+      APP_ENV: production
+      CACHE_POLICY: ${CACHE_POLICY:-tirac}
+      CACHE_KEY_HMAC_SECRET: ${CACHE_KEY_HMAC_SECRET:?set CACHE_KEY_HMAC_SECRET in .env (openssl rand -hex 32)}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
       TIRAC_PRODUCT_THRESHOLD: ${TIRAC_PRODUCT_THRESHOLD:-0.97}
       TIRAC_PRODUCT_TTL_SECONDS: ${TIRAC_PRODUCT_TTL_SECONDS:-900}
     depends_on:

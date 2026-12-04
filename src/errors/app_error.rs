@@ -28,6 +28,8 @@ pub enum AppErrorKind {
     /// An identical request is still being computed by another caller.
     CacheProcessingTimeout,
     NotFound,
+    /// The key store could not be reached. Authentication fails closed.
+    AuthUnavailable,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,6 +59,7 @@ impl AppErrorKind {
             Self::BudgetExceeded { .. } => "budget_exceeded",
             Self::CacheProcessingTimeout => "cache_processing_timeout",
             Self::NotFound => "not_found",
+            Self::AuthUnavailable => "auth_unavailable",
         }
     }
 }
@@ -118,6 +121,11 @@ impl AppError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "cache_processing_timeout",
                 "The same request is still being processed. Please retry shortly.",
+            ),
+            AppErrorKind::AuthUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_unavailable",
+                "Authentication is temporarily unavailable. Please retry shortly.",
             ),
             AppErrorKind::NotFound => (
                 StatusCode::NOT_FOUND,

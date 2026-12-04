@@ -22,6 +22,7 @@ pub struct SemanticCache {
     ttl_seconds: u64,
     max_entries: usize,
     threshold: f32,
+    expected_dimensions: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +87,10 @@ pub fn guard_tokens(text: &str) -> String {
 
 /// Hash of everything that must match exactly for two requests to share
 /// semantic entries. `None` when the request is not eligible.
-pub fn context_key(client_id: &str, request: &ChatCompletionRequest) -> Option<String> {
+/// Legacy (`CACHE_POLICY=basic`) group key. Only the basic arm of the cache
+/// planner calls this; TIRAC uses `TiracPolicy::semantic_context`, which is
+/// keyed, namespaced and scoped. Do not call this in TIRAC mode.
+pub(crate) fn context_key(client_id: &str, request: &ChatCompletionRequest) -> Option<String> {
     query_text(request)?;
 
     let history = &request.messages[..request.messages.len() - 1];
@@ -102,6 +106,30 @@ pub fn context_key(client_id: &str, request: &ChatCompletionRequest) -> Option<S
     Some(format!("sem:idx:{:x}", Sha256::digest(payload)))
 }
 
+/// Cache-boundary check: non-empty, finite, unit length, expected size.
+pub fn validate_vector(vector: &[f32], expected_dimensions: Option<usize>) -> Result<(), &'static str> {
+    if vector.is_empty() {
+        return Err("embedding is empty");
+    }
+    if let Some(expected) = expected_dimensions {
+        if vector.len() != expected {
+            return Err("embedding has the wrong number of dimensions");
+        }
+    }
+    if vector.iter().any(|v| !v.is_finite()) {
+        return Err("embedding contains non-finite values");
+    }
+    let norm = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if (norm - 1.0).abs() > 1e-3 {
+        return Err("embedding is not normalized");
+    }
+    Ok(())
+}
+
+fn invalid_vector(reason: &'static str) -> redis::RedisError {
+    redis::RedisError::from((redis::ErrorKind::TypeError, "invalid embedding", reason.to_string()))
+}
+
 fn best_match(
     query: &[f32],
     guard: &str,
@@ -110,7 +138,7 @@ fn best_match(
 ) -> Option<SemanticHit> {
     entries
         .into_iter()
-        .filter(|entry| entry.guard == guard)
+        .filter(|entry| entry.guard == guard && entry.embedding.len() == query.len())
         .map(|entry| (similarity(query, &entry.embedding), entry))
         .filter(|(score, _)| *score >= threshold)
         .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -141,11 +169,24 @@ impl SemanticCache {
             ttl_seconds,
             max_entries,
             threshold,
+            expected_dimensions: None,
         })
+    }
+
+    pub fn ttl_seconds(&self) -> u64 {
+        self.ttl_seconds
+    }
+
+    /// Pins the embedding size (`EMBEDDING_DIMENSIONS`). Vectors of any other
+    /// size are rejected at the cache boundary.
+    pub fn with_expected_dimensions(mut self, dimensions: Option<usize>) -> Self {
+        self.expected_dimensions = dimensions;
+        self
     }
 
 
     /// `embedding` must already be normalized (see [`normalize`]).
+    #[cfg(test)]
     pub async fn lookup(
         &self,
         context: &str,
@@ -164,6 +205,7 @@ impl SemanticCache {
         guard: &str,
         threshold: f32,
     ) -> redis::RedisResult<Option<SemanticHit>> {
+        validate_vector(embedding, self.expected_dimensions).map_err(invalid_vector)?;
         let threshold = threshold.max(self.threshold);
         let mut conn = self.client.get_multiplexed_async_connection().await?;
         let keys: Vec<String> = redis::cmd("LRANGE")
@@ -192,6 +234,7 @@ impl SemanticCache {
         Ok(best_match(embedding, guard, entries, threshold))
     }
 
+    #[cfg(test)]
     pub async fn store(
         &self,
         context: &str,
@@ -210,6 +253,7 @@ impl SemanticCache {
         response: &ChatResponse,
         ttl_seconds: u64,
     ) -> redis::RedisResult<()> {
+        validate_vector(&embedding, self.expected_dimensions).map_err(invalid_vector)?;
         let payload = serde_json::to_string(&Entry {
             embedding,
             guard: guard.to_string(),

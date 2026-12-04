@@ -6,7 +6,10 @@ use axum::{
 use uuid::Uuid;
 
 use crate::{
-    auth::api_key::{extract_api_key, validate_api_key},
+    auth::{
+        api_key::{extract_api_key, validate_api_key},
+        keystore,
+    },
     errors::app_error::{AppError, AppErrorKind},
     services::ollama::AppState,
 };
@@ -15,6 +18,10 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct AuthenticatedClient {
     pub client_id: String,
+    /// Authorization scope of the verified key. Never taken from the request.
+    pub scope: String,
+    /// Database key id (None for keys configured in the environment).
+    pub key_id: Option<Uuid>,
 }
 
 fn request_id_of(request: &Request) -> String {
@@ -27,11 +34,15 @@ fn request_id_of(request: &Request) -> String {
 
 /// Returns the client whose key matches. Every configured key is compared
 /// (no early exit) so response time does not reveal which client matched.
-fn find_client(state: &AppState, provided_key: &str) -> Option<String> {
-    let mut matched: Option<String> = None;
+fn find_client(state: &AppState, provided_key: &str) -> Option<AuthenticatedClient> {
+    let mut matched: Option<AuthenticatedClient> = None;
     for credential in &state.settings.clients {
         if validate_api_key(provided_key, &credential.api_key) {
-            matched = Some(credential.client_id.clone());
+            matched = Some(AuthenticatedClient {
+                client_id: credential.client_id.clone(),
+                scope: credential.scope.clone(),
+                key_id: None,
+            });
         }
     }
     matched
@@ -54,13 +65,34 @@ pub async fn auth_middleware(
         return Err(unauthorized(&request));
     };
 
-    let Some(client_id) = find_client(&state, &provided_key) else {
-        return Err(unauthorized(&request));
+    let client = match find_client(&state, &provided_key) {
+        Some(client) => client,
+        None => match keystore::lookup(&state.db, &provided_key).await {
+            Ok(Some(record)) => {
+                // A database tenant may never impersonate a configured client.
+                if state.settings.clients.iter().any(|c| c.client_id == record.tenant) {
+                    return Err(unauthorized(&request));
+                }
+                AuthenticatedClient {
+                    client_id: record.tenant,
+                    scope: record.scope,
+                    key_id: Some(record.key_id),
+                }
+            }
+            Ok(None) => return Err(unauthorized(&request)),
+            Err(err) => {
+                // Fail closed: an auth outage must never become an auth bypass.
+                eprintln!("api key lookup failed: {err}");
+                return Err(AppError {
+                    kind: AppErrorKind::AuthUnavailable,
+                    request_id: request_id_of(&request),
+                }
+                .into_response());
+            }
+        },
     };
 
-    request
-        .extensions_mut()
-        .insert(AuthenticatedClient { client_id });
+    request.extensions_mut().insert(client);
 
     Ok(next.run(request).await)
 }

@@ -24,7 +24,7 @@ use crate::{
     batch::{self, BatchRepository},
     budget::TokenBudget,
     cache::{
-        policy::{CacheContext, CachePolicy, TiracPolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE, DEFAULT_PRODUCT_TERMS},
+        policy::{CacheContext, CachePolicy, TiracPolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE, DEFAULT_PERSONAL_TERMS, DEFAULT_PRODUCT_TERMS, RequestedMode},
         RedisCache, SemanticCache,
     },
     config::AppSettings,
@@ -434,8 +434,8 @@ async fn http_api_exposes_routing_headers_usage_and_admin_report() {
     let acme = format!("acme{}", Uuid::new_v4().simple());
     let beta = format!("beta{}", Uuid::new_v4().simple());
     state.settings.clients = vec![
-        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into() },
-        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into() },
+        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into(), scope: "default".into() },
+        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into(), scope: "default".into() },
     ];
     state.settings.admin_api_key = Some("admin-secret-key".into());
     let app = create_app_with_state(state);
@@ -519,6 +519,7 @@ fn tirac_policy() -> CachePolicy {
             "e2e-tirac-secret-0123456789abcdef",
             DEFAULT_NON_CACHEABLE,
             DEFAULT_EXACT_ONLY,
+            DEFAULT_PERSONAL_TERMS,
             DEFAULT_PRODUCT_TERMS,
             0.97,
             900,
@@ -582,7 +583,7 @@ async fn tirac_same_tenant_gets_exact_and_semantic_hits() {
 async fn tirac_scope_and_context_version_partition_the_cache() {
     let (state, mock) = tirac_state().await;
     let a = unique_client();
-    let user = CacheContext { scope: Some("role:user".into()), context_version: Some("v1".into()) };
+    let user = CacheContext { scope: Some("role:user".into()), context_version: Some("v1".into()), ..Default::default() };
     let admin = CacheContext { scope: Some("role:admin".into()), ..user.clone() };
     let v2 = CacheContext { context_version: Some("v2".into()), ..user.clone() };
 
@@ -671,8 +672,8 @@ async fn tirac_http_invalidation_headers_and_rejections() {
     let acme = format!("acme{}", Uuid::new_v4().simple());
     let beta = format!("beta{}", Uuid::new_v4().simple());
     state.settings.clients = vec![
-        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into() },
-        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into() },
+        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into(), scope: "default".into() },
+        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into(), scope: "default".into() },
     ];
     let db = state.db.clone();
     let app = create_app_with_state(state);
@@ -734,8 +735,209 @@ async fn invalidation_is_refused_in_basic_mode() {
     state.settings.clients = vec![crate::config::settings::ClientCredential {
         client_id: unique_client(),
         api_key: "acme-secret-key".into(),
+        scope: "default".into(),
     }];
     let app = create_app_with_state(state);
     let response = app.oneshot(request("POST", "/v1/cache/invalidate", Some("acme-secret-key"), None)).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------------------
+// Hardening round: trusted tenant identity, request modes, vector validation,
+// cache failure behaviour, key store.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tirac_non_cacheable_requests_are_not_read_and_not_written() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let prompt = "show my last transaction please";
+    let CachePolicy::Tirac(policy) = &state.policy else { panic!("tirac expected") };
+    let cache = state.cache.clone().unwrap();
+
+    // Poison the exact slot that a cacheable request would use: it must be ignored.
+    let key = policy.exact_key(&a, 0, &ctx, &chat("m", prompt)).unwrap();
+    let mut poisoned = call_ctx(&state, &unique_client(), chat("m", "seed poison source text"), &ctx).await.response;
+    poisoned.choices[0].message.content = "POISONED".to_string();
+    cache.set_json(&key, &poisoned).await.unwrap();
+
+    let outcome = call_ctx(&state, &a, chat("m", prompt), &ctx).await;
+    assert_eq!(outcome.served_by, ServedBy::Upstream, "no cache read");
+    assert_ne!(outcome.response.choices[0].message.content, "POISONED");
+
+    // No write: the poisoned slot still holds exactly what we put there.
+    let stored: Option<crate::models::chat::ChatResponse> = cache.get_json(&key).await.unwrap();
+    assert_eq!(stored.unwrap().choices[0].message.content, "POISONED");
+    assert_eq!(mock.calls(), 2);
+}
+
+#[tokio::test]
+async fn tirac_personal_questions_are_exact_only() {
+    let (state, _mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let first = "how do i change my router name";
+    let similar = "how do i change my router name please";
+    assert_eq!(call_ctx(&state, &a, chat("m", first), &ctx).await.eligibility, Some("exact_only"));
+    assert_eq!(call_ctx(&state, &a, chat("m", first), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(call_ctx(&state, &a, chat("m", similar), &ctx).await.served_by, ServedBy::Upstream);
+}
+
+#[tokio::test]
+async fn tirac_request_mode_can_only_tighten() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let exact_only = CacheContext { mode: Some(RequestedMode::ExactOnly), ..Default::default() };
+    let bypass = CacheContext { mode: Some(RequestedMode::Bypass), ..Default::default() };
+    let open = CacheContext::default();
+
+    // Warm the cache normally.
+    call_ctx(&state, &a, chat("m", Q), &open).await;
+    // exact_only: identical hits, similar bypasses semantic.
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &exact_only).await.served_by, ServedBy::ExactCache);
+    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &exact_only).await.served_by, ServedBy::Upstream);
+    // bypass: even an identical, cached question goes upstream.
+    let before = mock.calls();
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &bypass).await.served_by, ServedBy::Upstream);
+    assert_eq!(mock.calls(), before + 1);
+}
+
+#[tokio::test]
+async fn corrupt_cache_entries_are_misses_not_failures() {
+    let (state, mock) = tirac_state().await;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let CachePolicy::Tirac(policy) = &state.policy else { panic!() };
+    let key = policy.exact_key(&a, 0, &ctx, &chat("m", Q)).unwrap();
+    let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("SET").arg(&key).arg("{not valid json").arg("EX").arg(60).query_async(&mut conn).await.unwrap();
+
+    let outcome = call_ctx(&state, &a, chat("m", Q), &ctx).await;
+    assert_eq!(outcome.served_by, ServedBy::Upstream);
+    // The bad entry was replaced by a fresh answer.
+    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn corrupt_semantic_entries_are_skipped() {
+    let sem = SemanticCache::new(redis(), 0.8, 60, 50).unwrap();
+    let ctx = format!("sem:idx:corrupt-{}", Uuid::new_v4());
+    let entry_key = format!("sem:entry:corrupt-{}", Uuid::new_v4());
+    let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
+    let _: () = redis::cmd("RPUSH").arg(&ctx).arg(&entry_key).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("SET").arg(&entry_key).arg("garbage").arg("EX").arg(60).query_async(&mut conn).await.unwrap();
+    let v = crate::cache::semantic::normalize(vec![1.0, 0.0]).unwrap();
+    assert!(sem.lookup_with_threshold(&ctx, &v, "", 0.9).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn semantic_cache_rejects_invalid_vectors_at_the_boundary() {
+    use crate::cache::semantic::validate_vector;
+    assert!(validate_vector(&[], None).is_err());
+    assert!(validate_vector(&[f32::NAN, 1.0], None).is_err());
+    assert!(validate_vector(&[3.0, 4.0], None).is_err(), "not normalized");
+    assert!(validate_vector(&[0.6, 0.8], Some(3)).is_err(), "wrong size");
+    assert!(validate_vector(&[0.6, 0.8], Some(2)).is_ok());
+
+    let sem = SemanticCache::new(redis(), 0.8, 60, 50).unwrap().with_expected_dimensions(Some(2));
+    let response = call(&base_state(Mock::default()).await.0, &unique_client(), chat("m", "seed")).await.unwrap().response;
+    let ctx = format!("sem:idx:valid-{}", Uuid::new_v4());
+    assert!(sem.store_with_ttl(&ctx, vec![3.0, 4.0], "", &response, 60).await.is_err());
+    assert!(sem.store_with_ttl(&ctx, vec![1.0, 0.0, 0.0], "", &response, 60).await.is_err());
+    assert!(sem.lookup_with_threshold(&ctx, &[f32::INFINITY, 0.0], "", 0.9).await.is_err());
+    assert!(sem.store_with_ttl(&ctx, vec![0.6, 0.8], "", &response, 60).await.is_ok());
+}
+
+#[test]
+fn pending_lock_must_outlive_the_longest_inference() {
+    assert!(RedisCache::try_new(redis(), 60, 30, 125).is_err());
+    assert!(RedisCache::try_new(redis(), 0, 180, 125).is_err());
+    assert!(RedisCache::try_new(redis(), 60, 180, 125).is_ok());
+}
+
+#[tokio::test]
+async fn database_keys_are_hashed_scoped_revocable_and_fail_closed() {
+    let (mut state, _mock) = tirac_state().await;
+    state.settings.admin_api_key = Some("admin-secret-key-123".into());
+    let db = state.db.clone();
+    let app = create_app_with_state(state.clone());
+    let tenant = format!("t{}", Uuid::new_v4().simple());
+
+    // Create two keys for one tenant with different scopes through the admin API.
+    let mut keys = Vec::new();
+    for scope in ["role.user", "role.admin"] {
+        let created = app.clone().oneshot(request("POST", "/v1/admin/keys", Some("admin-secret-key-123"),
+            Some(json!({"tenant": tenant, "scope": scope})))).await.unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = json_body(created).await;
+        keys.push((body["key_id"].as_str().unwrap().to_string(), body["api_key"].as_str().unwrap().to_string()));
+    }
+    let (user_id, user_key) = keys[0].clone();
+    let (_admin_id, admin_key) = keys[1].clone();
+    assert!(user_key.starts_with("gw_"));
+
+    // The plaintext is not stored; only its hash is.
+    let plaintext_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE key_hash = $1")
+        .bind(&user_key).fetch_one(&db).await.unwrap();
+    assert_eq!(plaintext_rows.0, 0);
+    let hashed_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE key_hash = $1")
+        .bind(crate::auth::keystore::hash_key(&user_key)).fetch_one(&db).await.unwrap();
+    assert_eq!(hashed_rows.0, 1);
+
+    // Same tenant, different verified scope: no cache sharing (identical or similar).
+    let chat_with = |key: &str, text: &str| request("POST", "/v1/chat/completions", Some(key),
+        Some(json!({"model": "m", "messages": [{"role": "user", "content": text}]})));
+    let first = app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap();
+    assert_eq!(first.headers()["x-gateway-cache"], "miss");
+    assert_eq!(app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap().headers()["x-gateway-cache"], "exact");
+    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q)).await.unwrap().headers()["x-gateway-cache"], "miss");
+    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q_SIMILAR)).await.unwrap().headers()["x-gateway-cache"], "semantic");
+
+    // Unknown gw_ key and a key without the prefix are both 401.
+    assert_eq!(app.clone().oneshot(chat_with("gw_unknown", Q)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    // A tenant may not reuse a configured client's name.
+    let clash = app.clone().oneshot(request("POST", "/v1/admin/keys", Some("admin-secret-key-123"),
+        Some(json!({"tenant": "default-client"})))).await.unwrap();
+    assert_eq!(clash.status(), StatusCode::BAD_REQUEST);
+    // Admin endpoints need the admin key.
+    assert_eq!(app.clone().oneshot(request("POST", "/v1/admin/keys", Some(&user_key), Some(json!({"tenant": "x"})))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // Revocation takes effect on the very next request.
+    let revoked = app.clone().oneshot(request("POST", &format!("/v1/admin/keys/{user_id}/revoke"), Some("admin-secret-key-123"), None)).await.unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q)).await.unwrap().status(), StatusCode::OK);
+
+    // Key store unreachable: reject (503), never allow.
+    let mut broken = state.clone();
+    broken.db = sqlx::postgres::PgPoolOptions::new().acquire_timeout(std::time::Duration::from_secs(2)).connect_lazy("postgres://nobody:nope@127.0.0.1:1/none").unwrap();
+    let broken_app = create_app_with_state(broken);
+    assert_eq!(broken_app.oneshot(chat_with(&admin_key, Q)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn configured_key_scope_comes_from_the_key_not_the_request() {
+    let (mut state, _mock) = tirac_state().await;
+    let tenant = format!("sc{}", Uuid::new_v4().simple());
+    state.settings.clients = vec![crate::config::settings::ClientCredential {
+        client_id: tenant.clone(), api_key: "scoped-secret-key-1".into(), scope: "role.user".into(),
+    }];
+    let app = create_app_with_state(state);
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": Q}]});
+    let post = |extra: Option<(&'static str, &str)>| {
+        let mut r = request("POST", "/v1/chat/completions", Some("scoped-secret-key-1"), Some(body.clone()));
+        if let Some((k, v)) = extra { r.headers_mut().insert(axum::http::HeaderName::from_static(k), v.parse().unwrap()); }
+        r
+    };
+    assert_eq!(app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"], "miss");
+    // A caller header cannot widen or replace the trusted scope, only split further.
+    assert_eq!(app.clone().oneshot(post(Some(("x-cache-scope", "role.admin")))).await.unwrap().headers()["x-gateway-cache"], "miss");
+    assert_eq!(app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"], "exact");
+    // public_shared is intentionally unsupported.
+    assert_eq!(app.clone().oneshot(post(Some(("x-cache-mode", "public_shared")))).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let bypass = app.clone().oneshot(post(Some(("x-cache-mode", "bypass")))).await.unwrap();
+    assert_eq!(bypass.headers()["x-gateway-cache"], "miss");
+    assert_eq!(bypass.headers()["x-gateway-cache-eligibility"], "non_cacheable");
 }

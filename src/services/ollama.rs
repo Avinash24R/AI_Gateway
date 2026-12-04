@@ -14,11 +14,14 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
-    auth::middleware::{admin_middleware, auth_middleware, AuthenticatedClient},
+    auth::{
+        self,
+        middleware::{admin_middleware, auth_middleware, AuthenticatedClient},
+    },
     batch,
     budget::TokenBudget,
     cache::{
-        policy::{self, CacheContext, CachePolicy, TiracPolicy},
+        policy::{self, CacheContext, CachePolicy, RequestedMode, TiracPolicy},
         RedisCache, SemanticCache,
     },
     config::{env_bool, env_parse, get_optional_env, AppSettings},
@@ -101,25 +104,24 @@ fn build_rate_limiter() -> Result<Option<RateLimiter>, String> {
     )))
 }
 
+/// Longest single inference: the upstream deadline (60 s) for the first model
+/// plus one escalation to the larger model, with a little slack.
+const MIN_PENDING_LOCK_TTL_SECONDS: u64 = 125;
+
 fn build_cache() -> Result<Option<RedisCache>, String> {
     if !env_bool("CACHE_ENABLED", false) {
         return Ok(None);
     }
 
     let ttl_seconds: u64 = env_parse("CACHE_TTL_SECONDS", 60)?;
-    if ttl_seconds == 0 {
-        return Err("CACHE_TTL_SECONDS must be greater than zero".to_string());
-    }
     let pending_ttl: u64 = env_parse("PENDING_LOCK_TTL_SECONDS", 180)?;
-    if pending_ttl == 0 {
-        return Err("PENDING_LOCK_TTL_SECONDS must be greater than zero".to_string());
-    }
 
-    Ok(Some(RedisCache::new_with_pending_ttl(
+    Ok(Some(RedisCache::try_new(
         redis_client_for("CACHE_ENABLED")?,
         ttl_seconds,
         pending_ttl,
-    )))
+        MIN_PENDING_LOCK_TTL_SECONDS,
+    )?))
 }
 
 fn build_router_and_pricing() -> Result<(ModelRouter, PricingTable), String> {
@@ -164,13 +166,51 @@ fn build_semantic(base_url: &str) -> Result<(Option<SemanticCache>, Option<Embed
         env_parse("SEMANTIC_CACHE_THRESHOLD", 0.92)?,
         env_parse("SEMANTIC_CACHE_TTL_SECONDS", 3600)?,
         env_parse("SEMANTIC_CACHE_MAX_ENTRIES", 200)?,
-    )?;
+    )?
+    .with_expected_dimensions(
+        match get_optional_env("EMBEDDING_DIMENSIONS", "").as_str() {
+            "" => None,
+            value => Some(
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|d| *d > 0)
+                    .ok_or_else(|| "EMBEDDING_DIMENSIONS must be a positive integer".to_string())?,
+            ),
+        },
+    );
     let embedder = Embedder::new(base_url, get_optional_env("EMBEDDING_MODEL", "all-minilm"));
 
     Ok((Some(cache), Some(embedder)))
 }
 
+/// Production must choose its cache policy on purpose: an unset variable
+/// would otherwise silently run the unscoped `basic` cache.
+fn check_production_policy(
+    production: bool,
+    chosen: Option<&str>,
+    allow_basic: bool,
+) -> Result<(), String> {
+    if !production {
+        return Ok(());
+    }
+    match chosen.map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()).as_deref() {
+        None => Err("APP_ENV=production requires CACHE_POLICY to be set explicitly (tirac recommended)".to_string()),
+        Some("basic") if !allow_basic => Err(
+            "CACHE_POLICY=basic in production needs ALLOW_BASIC_CACHE_IN_PRODUCTION=true; \
+             basic keys are not tenant-namespaced or keyed"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn build_policy(cache_enabled: bool) -> Result<CachePolicy, String> {
+    check_production_policy(
+        get_optional_env("APP_ENV", "development").eq_ignore_ascii_case("production"),
+        std::env::var("CACHE_POLICY").ok().as_deref(),
+        env_bool("ALLOW_BASIC_CACHE_IN_PRODUCTION", false),
+    )?;
     match get_optional_env("CACHE_POLICY", "basic").to_lowercase().as_str() {
         "basic" => Ok(CachePolicy::Basic),
         "tirac" => {
@@ -182,6 +222,7 @@ fn build_policy(cache_enabled: bool) -> Result<CachePolicy, String> {
                 &secret,
                 &get_optional_env("TIRAC_NON_CACHEABLE_TERMS", policy::DEFAULT_NON_CACHEABLE),
                 &get_optional_env("TIRAC_EXACT_ONLY_TERMS", policy::DEFAULT_EXACT_ONLY),
+                &get_optional_env("TIRAC_PERSONAL_TERMS", policy::DEFAULT_PERSONAL_TERMS),
                 &get_optional_env("TIRAC_PRODUCT_TERMS", policy::DEFAULT_PRODUCT_TERMS),
                 env_parse("TIRAC_PRODUCT_THRESHOLD", 0.97)?,
                 env_parse("TIRAC_PRODUCT_TTL_SECONDS", 900)?,
@@ -377,7 +418,7 @@ fn with_gateway_headers(outcome: &CompletionOutcome) -> Response {
 }
 
 /// Reads the optional `x-cache-scope` / `x-context-version` headers.
-fn cache_context(headers: &HeaderMap) -> Result<CacheContext, &'static str> {
+fn cache_context(headers: &HeaderMap, client: &AuthenticatedClient) -> Result<CacheContext, &'static str> {
     let read = |name: &str| -> Result<Option<String>, &'static str> {
         match headers.get(name) {
             None => Ok(None),
@@ -388,9 +429,16 @@ fn cache_context(headers: &HeaderMap) -> Result<CacheContext, &'static str> {
                 .map(Some),
         }
     };
+    let mode = match read("x-cache-mode")? {
+        Some(value) => RequestedMode::parse(&value)?,
+        None => None,
+    };
     Ok(CacheContext {
+        // From the verified API key, never from the request.
+        trusted_scope: client.scope.clone(),
         scope: read("x-cache-scope")?,
         context_version: read("x-context-version")?,
+        mode,
     })
 }
 
@@ -444,7 +492,7 @@ async fn chat_completions(
         .into_response();
     }
 
-    let cache_ctx = match cache_context(&headers) {
+    let cache_ctx = match cache_context(&headers, &client) {
         Ok(ctx) => ctx,
         Err(message) => {
             return AppError { kind: AppErrorKind::InvalidRequest(message), request_id }
@@ -502,6 +550,8 @@ pub fn create_app_with_state(state: AppState) -> Router {
 
     let admin = Router::new()
         .route("/v1/admin/usage", get(usage::admin_usage))
+        .route("/v1/admin/keys", post(auth::admin::create_key))
+        .route("/v1/admin/keys/{key_id}/revoke", post(auth::admin::revoke_key))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             admin_middleware,
@@ -518,6 +568,17 @@ pub fn create_app_with_state(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn production_must_choose_a_cache_policy_explicitly() {
+        use super::check_production_policy as check;
+        assert!(check(false, None, false).is_ok());
+        assert!(check(true, None, false).is_err());
+        assert!(check(true, Some("  "), false).is_err());
+        assert!(check(true, Some("basic"), false).is_err());
+        assert!(check(true, Some("basic"), true).is_ok());
+        assert!(check(true, Some("tirac"), false).is_ok());
+    }
+
     use super::*;
 
     #[test]

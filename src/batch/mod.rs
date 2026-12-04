@@ -25,7 +25,7 @@ use crate::{
     errors::app_error::{map_json_rejection, AppError, AppErrorKind},
     models::chat::ChatCompletionRequest,
     services::{
-        completion::{run_completion, Origin},
+        completion::Origin,
         ollama::AppState,
     },
 };
@@ -58,6 +58,7 @@ pub fn validate_submission(submission: &BatchSubmitRequest) -> Result<(), &'stat
 pub struct ClaimedJob {
     pub id: Uuid,
     pub client_id: String,
+    pub scope: String,
     pub request: Value,
     pub attempts: i32,
 }
@@ -85,18 +86,30 @@ impl BatchRepository {
         client_id: &str,
         requests: &[ChatCompletionRequest],
     ) -> Result<Uuid, sqlx::Error> {
+        self.enqueue_scoped(client_id, crate::config::settings::DEFAULT_SCOPE, requests).await
+    }
+
+    /// Stores the verified key's scope with every item so batch answers are
+    /// cached in the same partition as interactive ones.
+    pub async fn enqueue_scoped(
+        &self,
+        client_id: &str,
+        scope: &str,
+        requests: &[ChatCompletionRequest],
+    ) -> Result<Uuid, sqlx::Error> {
         let batch_id = Uuid::new_v4();
         let mut tx = self.pool.begin().await?;
 
         for (index, request) in requests.iter().enumerate() {
             let payload = serde_json::to_value(request).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
             sqlx::query(
-                "INSERT INTO batch_jobs (batch_id, item_index, client_id, request) VALUES ($1, $2, $3, $4)",
+                "INSERT INTO batch_jobs (batch_id, item_index, client_id, request, scope) VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(batch_id)
             .bind(index as i32)
             .bind(client_id)
             .bind(payload)
+            .bind(scope)
             .execute(&mut *tx)
             .await?;
         }
@@ -125,7 +138,7 @@ impl BatchRepository {
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
-            RETURNING id, client_id, request, attempts
+            RETURNING id, client_id, request, attempts, scope
             "#,
         )
         .bind(MAX_ATTEMPTS)
@@ -137,6 +150,7 @@ impl BatchRepository {
             Ok(ClaimedJob {
                 id: row.try_get("id")?,
                 client_id: row.try_get("client_id")?,
+                scope: row.try_get("scope")?,
                 request: row.try_get("request")?,
                 attempts: row.try_get("attempts")?,
             })
@@ -290,7 +304,7 @@ pub async fn submit_batch(
     }
 
     match BatchRepository::new(state.db.clone())
-        .enqueue(&client.client_id, &submission.requests)
+        .enqueue_scoped(&client.client_id, &client.scope, &submission.requests)
         .await
     {
         Ok(batch_id) => (
@@ -388,7 +402,19 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
         }
     };
 
-    let outcome = run_completion(state, &job.client_id, Uuid::new_v4(), request, Origin::Batch).await;
+    let ctx = crate::cache::policy::CacheContext {
+        trusted_scope: job.scope.clone(),
+        ..Default::default()
+    };
+    let outcome = crate::services::completion::run_completion_with(
+        state,
+        &job.client_id,
+        Uuid::new_v4(),
+        request,
+        Origin::Batch,
+        &ctx,
+    )
+    .await;
 
     let saved = match outcome {
         Ok(outcome) => match serde_json::to_value(&outcome.response) {
@@ -408,9 +434,6 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
         eprintln!("failed to update batch job {}: {err}", job.id);
     }
 }
-
-#[cfg(test)]
-pub(crate) static BATCH_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -490,7 +513,6 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_claim_complete_roundtrip() {
-        let _guard = BATCH_TEST_LOCK.lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-test-{}", Uuid::new_v4());
@@ -532,7 +554,6 @@ mod tests {
 
     #[tokio::test]
     async fn two_workers_never_claim_the_same_job() {
-        let _guard = BATCH_TEST_LOCK.lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-race-{}", Uuid::new_v4());

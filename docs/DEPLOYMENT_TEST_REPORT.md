@@ -83,6 +83,20 @@ Found while testing: leftover queued rows in `batch_jobs` from interrupted runs 
 
 Still untested here: image pulls, arm64 build, real certificates, Oracle console steps, and container networking (see above).
 
+## Re-test after the security-hardening round
+
+| Check | Result |
+|---|---|
+| `docker compose config` for prod: without `CACHE_KEY_HMAC_SECRET` | refuses ("required variable ... is missing"); with it: valid, `APP_ENV=production`, `CACHE_POLICY=tirac` |
+| Gateway start-up refusals (real binary, compose env): production with no `CACHE_POLICY`; production + `basic`; `PENDING_LOCK_TTL_SECONDS=30` | all refused with a clear message |
+| Real binary behind real Caddy: `deploy/smoke-test.sh` | 8 passed, 0 failed |
+| `/v1/admin/keys` through Caddy | 404 (admin API not public) |
+| On loopback: create a database key, use it (miss then exact hit), revoke it, use it again | 201 -> 200 -> 200 -> revoked -> 401; table holds only the hash |
+| CI replay (no `.env`, `--locked`, empty batch table), 3 runs | 130 tests passed each time |
+
+Found and fixed while testing: the database pool now has a 5 s acquire timeout so a database outage returns 503
+quickly instead of hanging 30 s. Not verifiable here: image pulls, arm64 build, certificates, Oracle steps.
+
 ## What to do on your first real deployment
 
 1. Push, wait for the **Publish image** workflow to finish, make the package public.

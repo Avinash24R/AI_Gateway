@@ -251,7 +251,10 @@ async fn plan_cache(
         CachePolicy::Basic => Ok(CachePlan {
             cache_key: build_cache_key(client_id, req).map_err(|_| AppErrorKind::InvalidJson)?,
             semantic_ctx: if !streaming && state.semantic.is_some() {
-                semantic::context_key(client_id, req)
+                // Embedding model is part of the group key: vectors from
+                // different models are not comparable.
+                let model = state.embedder.as_ref().map(|e| e.model()).unwrap_or("");
+                semantic::context_key(client_id, req).map(|key| format!("{key}:{model}"))
             } else {
                 None
             },
@@ -261,7 +264,7 @@ async fn plan_cache(
             ttl_override: None,
         }),
         CachePolicy::Tirac(policy) => {
-            let decision = policy.classify(req);
+            let decision = policy.classify(req, ctx.mode);
             let blocked = || CachePlan {
                 cache_key: String::new(),
                 semantic_ctx: None,
@@ -288,7 +291,10 @@ async fn plan_cache(
             let product = decision.category == "product";
             let semantic_ctx = (decision.eligibility == Eligibility::Cacheable
                 && state.semantic.is_some())
-            .then(|| policy.semantic_context(client_id, namespace, ctx, req))
+            .then(|| {
+                let model = state.embedder.as_ref().map(|e| e.model()).unwrap_or("");
+                policy.semantic_context(client_id, namespace, ctx, req, model)
+            })
             .flatten();
             Ok(CachePlan {
                 cache_key,
@@ -490,7 +496,10 @@ pub async fn run_completion_with(
                 {
                     let stored = match ttl_override {
                         Some(ttl) => sem.store_with_ttl(ctx, vector, &guard, &body, ttl).await,
-                        None => sem.store(ctx, vector, &guard, &body).await,
+                        None => {
+                            sem.store_with_ttl(ctx, vector, &guard, &body, sem.ttl_seconds())
+                                .await
+                        }
                     };
                     if let Err(err) = stored {
                         eprintln!("semantic cache write failed: {err}");
