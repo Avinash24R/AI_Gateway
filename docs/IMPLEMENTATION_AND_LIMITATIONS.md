@@ -42,7 +42,7 @@ auth → rate limit → ① route model → ② exact cache → ③ semantic cac
 
 ## 3. How it was verified
 
-* **130 automated tests** (43 original + 87 new, including adversarial TIRAC isolation tests: cross-tenant identical and similar misses, scope / context-version / model / namespace changes, sensitive and code requests, stricter product threshold, fail-closed, spoofed `tenant_id` rejected, revoked key 401), stable over repeated parallel runs, passing with no `.env`
+* **157 automated tests** (43 original + 114 new, including adversarial TIRAC isolation tests: cross-tenant identical and similar misses, scope / context-version / model / namespace changes, sensitive and code requests, stricter product threshold, fail-closed, spoofed `tenant_id` rejected, revoked key 401), stable over repeated parallel runs, passing with no `.env`
   (as CI would run them). They use a real Postgres and Redis.
 * **End-to-end tests with a fake model server** that records which model was called. They prove: simple
   prompts go to the small model and hard ones to the large; escalation when the small model is missing;
@@ -186,3 +186,16 @@ Oracle's console/firewall steps, and Ollama model downloads.
 | End-to-end tests | `src/services/e2e_tests.rs` |
 | Tooling | `tools/mock_ollama.py`, `tools/benchmark.py` |
 | Deployment | `Dockerfile`, `deploy/`, `.github/workflows/`, `DEPLOY.md` |
+
+## Ollama Cloud support
+
+* `OLLAMA_API_KEY` (optional) is sent as `Authorization: Bearer <key>` on chat and embedding calls. It is set as a
+  sensitive header, redirects are disabled so it cannot be forwarded to another host, it is never logged, returned
+  or hashed into cache keys, and `Debug` output redacts it.
+* Startup refuses: `https://ollama.com` without a key; a key with a non-loopback `http://` URL; URLs with embedded
+  credentials; keys with spaces or control characters.
+* Upstream `401/403` is logged as an operator problem and returned to callers as a generic `502`. Upstream `429` is
+  returned as `503` + `Retry-After`.
+* Limits: this was tested against a mock server, **not** against ollama.com (no network access to it here). Prompts
+  sent to a cloud model server leave your infrastructure. Cloud concurrency limits depend on the plan; set
+  `MAX_INFLIGHT_INFERENCES` to match. The semantic cache needs `/api/embed`, which a cloud key may not allow.

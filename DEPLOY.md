@@ -3,6 +3,27 @@
 Goal: a public URL like `https://gateway.<your-domain>/health` that anyone can reach, with chat/batch/usage
 endpoints protected by API keys, HTTPS certificates handled automatically, and Postgres/Redis never exposed.
 
+## Which model server? (this guide's default: Ollama Cloud)
+
+The default setup uses **Ollama Cloud**: the models run on ollama.com, so the VM needs no GPU, no model downloads
+and little RAM; a 1 GB micro VM is enough. You only need an API key.
+
+1. Sign in at https://ollama.com/signin and create a key at https://ollama.com/settings/keys.
+2. Put it in `deploy/.env` as `OLLAMA_API_KEY=...` (step 6). The gateway sends it as `Authorization: Bearer <key>`
+   and only over `https://`. It is never logged, never returned to callers and never put in a cache key.
+3. Check which model names your key can use (direct-API names have **no** `-cloud` suffix):
+   `curl -H "Authorization: Bearer $OLLAMA_API_KEY" https://ollama.com/api/tags`
+4. Match `MAX_INFLIGHT_INFERENCES` to your plan's concurrent-request limit (Free 1, Pro 3, Max 10 when this was
+   written; check ollama.com/pricing). Requests beyond it wait briefly, then get `503` + `Retry-After` instead of
+   hitting the provider's limit. If the provider itself answers `429`, the gateway passes that on as `503` + `Retry-After`.
+
+**Privacy note:** with a cloud model server, prompts leave your VM and go to ollama.com. Read Ollama's current
+data-handling terms before sending customer data, and do not send anything you may not share with a third party.
+The gateway's cache, key and retention protections apply to your side only.
+
+Prefer to keep prompts on your own machine? Skip the key, set `OLLAMA_BASE_URL=http://ollama:11434`, start with
+`--profile with-ollama`, and follow the local-model parts below (sections 0 and 6).
+
 ## 0. Check what "free" gives you today
 
 Oracle changed its Always Free limits in 2026, and many blog posts still show the old numbers. As of the
@@ -106,7 +127,7 @@ Wait until `ping <name>` shows the VM's IP.
 git clone https://github.com/Avinash24R/AI_Gateway.git && cd AI_Gateway/deploy
 cp .env.prod.example .env
 nano .env        # set DOMAIN, POSTGRES_PASSWORD, GATEWAY_API_KEYS, GATEWAY_ADMIN_KEY,
-                 # CACHE_KEY_HMAC_SECRET, models
+                 # CACHE_KEY_HMAC_SECRET, OLLAMA_API_KEY, models
 ```
 
 **Safe caching (TIRAC) is on by default in production.** `deploy/docker-compose.prod.yml` sets
@@ -114,6 +135,7 @@ nano .env        # set DOMAIN, POSTGRES_PASSWORD, GATEWAY_API_KEYS, GATEWAY_ADMI
 
 ```bash
 echo "CACHE_KEY_HMAC_SECRET=$(openssl rand -hex 32)" >> .env     # or paste it with nano
+echo "REDIS_PASSWORD=$(openssl rand -hex 24)" >> .env              # Redis now requires a password
 ```
 
 Guard rails you can rely on (each one stops the gateway at start-up with a message in
@@ -123,6 +145,8 @@ Guard rails you can rely on (each one stops the gateway at start-up with a messa
   you also set `ALLOW_BASIC_CACHE_IN_PRODUCTION=true`.
 * Missing, short or placeholder `CACHE_KEY_HMAC_SECRET` -> refused. `tirac` needs `CACHE_ENABLED=true` (set in the compose file).
 * `PENDING_LOCK_TTL_SECONDS` below 125 -> refused (the in-flight lock must outlive the longest inference).
+* Redis has no password or a weak one in `REDIS_URL` -> refused (compose also refuses to start without `REDIS_PASSWORD`).
+  Only for a private, trusted network can you set `ALLOW_UNAUTHENTICATED_REDIS=true`.
 * Keep `CACHE_KEY_HMAC_SECRET` stable. Changing it is a safe way to empty every cache at once, but do not rotate it casually.
 
 After deploying, a chat response carries `x-gateway-cache-eligibility`, and `POST /v1/cache/invalidate`
@@ -133,14 +157,18 @@ than 16 characters or contains `change-me` / `replace-with`, so the example valu
 (`docker compose logs gateway` shows the reason). `.env` is git-ignored; never commit it.
 
 ```bash
-docker compose -f docker-compose.prod.yml --profile with-ollama up -d     # A1: gateway + models
-# or, without local models (micro VM, or a model server elsewhere):
+# Ollama Cloud (default): nothing to download
 docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml logs gateway | grep "model server"   # expect: api_key=set
 
-# A1 only: download the models you named in .env
+# --- Only if you self-host models instead (OLLAMA_BASE_URL=http://ollama:11434, OLLAMA_API_KEY empty) ---
+docker compose -f docker-compose.prod.yml --profile with-ollama up -d
 docker compose -f docker-compose.prod.yml exec ollama ollama pull qwen2.5:0.5b
 docker compose -f docker-compose.prod.yml exec ollama ollama pull qwen2.5:1.5b
-# optional semantic cache:  ollama pull all-minilm   and set SEMANTIC_CACHE_ENABLED=true
+# and set ROUTER_SMALL_MODEL / ROUTER_LARGE_MODEL / MODEL_PRICING to those names
+
+# Semantic cache is off by default. It needs an embedding model; with Ollama Cloud only enable it after
+# confirming your key can call /api/embed (it may not), otherwise leave SEMANTIC_CACHE_ENABLED=false.
 ```
 
 ## 7. Verify
@@ -183,6 +211,13 @@ curl -s localhost:3421/v1/admin/usage -H "Authorization: Bearer <GATEWAY_ADMIN_K
 | Backup the database | `docker compose -f docker-compose.prod.yml exec postgres pg_dump -U rust_ai rust_ai > backup.sql` |
 | Add a fixed client | append `name:<new-key>[:scope]` to `GATEWAY_API_KEYS`, then `up -d` |
 | Issue / revoke a runtime key | see step 9 (no restart needed) |
+| Metrics (Prometheus text) | `/metrics` is blocked by Caddy on purpose. From the VM: `curl -H "Authorization: Bearer $GATEWAY_ADMIN_KEY" http://127.0.0.1:3421/metrics` (publish the port on loopback only if needed) |
+
+Limits you can tune in `.env` (defaults in `.env.prod.example`): `MAX_INFLIGHT_INFERENCES` (concurrent model calls;
+excess requests wait up to `INFERENCE_QUEUE_TIMEOUT_MS`, then get `503` + `Retry-After`), `AUTH_FAIL_LIMIT_PER_MINUTE`
+(failed logins per client address before `429`), `BATCH_RETENTION_DAYS` (finished batch prompts/answers are deleted
+after this many days), and the `DB_*` pool settings. Many users behind one office address share the failed-login
+limit; raise it for large offices.
 
 ## 9. Issue and revoke customer keys (no restart)
 
@@ -227,12 +262,19 @@ Redis outage only disables caching (requests still reach the model).
 | Gateway restarts in a loop, log says "API key ... placeholder or shorter than 16" | You left an example secret in `.env`. Generate real ones with `openssl rand -hex 32` |
 | `exec format error` in `docker compose logs` | Image architecture doesn't match the VM. The workflow publishes amd64 + arm64; make sure it finished and pull again |
 | `pull access denied` / `unauthorized` for the image | GHCR package is still private: make it public, or `docker login ghcr.io` |
-| Chat returns `404 model_unavailable` | Model not downloaded: `docker compose exec ollama ollama pull <model>` for both router models |
+| Chat returns `404 model_unavailable` | Cloud: the model name is wrong for your key (no `-cloud` suffix; list with `/api/tags`). Self-hosted: `docker compose exec ollama ollama pull <model>` for both router models |
+| Chat returns `502`, log says "model server rejected the gateway's credentials" | `OLLAMA_API_KEY` is wrong, revoked or expired. Create a new key at ollama.com/settings/keys, update `.env`, `docker compose up -d` |
+| Gateway exits: "requires OLLAMA_API_KEY" | `OLLAMA_BASE_URL` is ollama.com but the key is empty |
+| Gateway exits: "would be sent in clear text" | You set a key with an `http://` URL to a remote host. Use `https://` |
+| Many `503 overloaded` during bursts with Ollama Cloud | Your plan's concurrent-request limit is reached. Set `MAX_INFLIGHT_INFERENCES` to it, raise `INFERENCE_QUEUE_TIMEOUT_MS`, or upgrade the plan |
 | Chat returns `502/504` | Gateway can't reach the model server: check `OLLAMA_BASE_URL`; first request after idle can be slow while the model loads |
 | `429 rate_limited` | Per-client burst limit (30 requests, refilling 0.5/s by default). Adjust `RATE_LIMIT_*` |
 | `429 budget_exceeded` | Daily token budget used up; resets at 00:00 UTC. Cache hits still work |
 | Gateway exits at start: `requires CACHE_POLICY`, `CACHE_KEY_HMAC_SECRET must be at least 16...`, `PENDING_LOCK_TTL_SECONDS ... must be at least 125` | Deliberate guard rails (step 6). Set the named variable; do not weaken them |
 | `docker compose up` stops with `required variable CACHE_KEY_HMAC_SECRET is missing` | Add `CACHE_KEY_HMAC_SECRET=$(openssl rand -hex 32)` to `.env` |
+| Gateway exits at start about Redis password | Set a strong `REDIS_PASSWORD` in `.env`; the gateway refuses a missing or weak one in production |
+| `429` with `Retry-After` on every request from one address | Failed-login throttle (too many wrong keys from that address). Wait a minute, fix the client key, or raise `AUTH_FAIL_LIMIT_PER_MINUTE` |
+| `503 overloaded` with `Retry-After` | All inference slots busy. Client should retry; tune `MAX_INFLIGHT_INFERENCES` to your hardware |
 | `503 auth_unavailable` | Postgres is unreachable (authentication fails closed). `docker compose ps`, `logs postgres` |
 | `401` for a `gw_...` key that worked yesterday | The key was revoked (step 9), or the tenant name now clashes with a client in `GATEWAY_API_KEYS` |
 | Containers killed (`OOMKilled`) | Model too large for the VM. Use a smaller model or the Arm instance; check `docker stats` |
@@ -242,11 +284,11 @@ Redis outage only disables caching (requests still reach the model).
 Checked with real tools before this guide was finalised (details in `docs/DEPLOYMENT_TEST_REPORT.md`): both
 compose files, the workflows (`actionlint` + GitHub's schema), the Caddyfile (Caddy `validate`), the gateway running
 with the exact environment the compose file produces behind real Caddy, the Dockerfile's build steps, the CI
-test run on an empty database (130 tests), the smoke test, graceful shutdown, the production start-up refusals, and
+test run on an empty database (157 tests), the smoke test, graceful shutdown, the production start-up refusals (including Redis password), the failed-login throttle and `/metrics` blocking through Caddy, and
 creating, using and revoking a database key through the real stack.
 
 **Not** verifiable without your accounts and machines, so expect to confirm them on the first run: pulling the
-published image, the arm64 build, certificate issuance, Oracle's console/firewall steps, and Ollama model downloads.
+published image, the arm64 build, certificate issuance, Oracle's console/firewall steps, and Ollama Cloud calls with a real key (the gateway's key handling is tested against a mock, not against ollama.com), Ollama model downloads.
 
 ## Sources
 

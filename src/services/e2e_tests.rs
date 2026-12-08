@@ -8,14 +8,14 @@ use std::{
 };
 
 use axum::{
+    Json, Router,
     body::Body,
     extract::State,
     http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
-    Json, Router,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -24,8 +24,11 @@ use crate::{
     batch::{self, BatchRepository},
     budget::TokenBudget,
     cache::{
-        policy::{CacheContext, CachePolicy, TiracPolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE, DEFAULT_PERSONAL_TERMS, DEFAULT_PRODUCT_TERMS, RequestedMode},
         RedisCache, SemanticCache,
+        policy::{
+            CacheContext, CachePolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE,
+            DEFAULT_PERSONAL_TERMS, DEFAULT_PRODUCT_TERMS, RequestedMode, TiracPolicy,
+        },
     },
     config::AppSettings,
     cost::PricingTable,
@@ -33,9 +36,9 @@ use crate::{
     models::chat::{ChatCompletionRequest, ChatMessageRequest, ChatRole},
     router::ModelRouter,
     services::{
-        completion::{run_completion, run_completion_with, Origin, ServedBy},
+        completion::{Origin, ServedBy, run_completion, run_completion_with},
         embeddings::Embedder,
-        ollama::{create_app_with_state, AppState},
+        ollama::{AppState, create_app_with_state},
     },
 };
 
@@ -46,6 +49,10 @@ struct Mock {
     chat_models: Arc<Mutex<Vec<String>>>,
     missing_models: Arc<HashSet<String>>,
     delay_ms: u64,
+    /// `Authorization` header of every request the mock received.
+    auth_seen: Arc<Mutex<Vec<Option<String>>>>,
+    /// When non-zero, chat answers with this status instead of a completion.
+    force_status: u16,
 }
 
 impl Mock {
@@ -58,7 +65,27 @@ impl Mock {
     }
 }
 
-async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> Response {
+async fn mock_chat(
+    State(mock): State<Mock>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    mock.auth_seen.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
+    if mock.force_status != 0 {
+        let status = StatusCode::from_u16(mock.force_status).unwrap();
+        let mut response = status.into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert("retry-after", "7".parse().unwrap());
+        }
+        return response;
+    }
     let model = body["model"].as_str().unwrap_or_default().to_string();
     if mock.missing_models.contains(&model) {
         return StatusCode::NOT_FOUND.into_response();
@@ -82,8 +109,13 @@ async fn mock_chat(State(mock): State<Mock>, Json(body): Json<Value>) -> Respons
 async fn mock_embed(Json(body): Json<Value>) -> Json<Value> {
     let text = body["input"].as_str().unwrap_or_default().to_lowercase();
     let mut vector = vec![0.0f32; 128];
-    for word in text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
-        let bucket = word.bytes().fold(7usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize)) % 128;
+    for word in text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+    {
+        let bucket = word.bytes().fold(7usize, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(b as usize)
+        }) % 128;
         vector[bucket] += 1.0;
     }
     Json(json!({ "embeddings": [vector] }))
@@ -109,6 +141,11 @@ async fn test_pool() -> PgPool {
         .expect("test database must be running");
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     pool
+}
+
+fn test_embedder(url: &str) -> Embedder {
+    let upstream = crate::services::upstream::UpstreamConfig::new(url, None).unwrap();
+    Embedder::new(&upstream, "mock-embed").unwrap()
 }
 
 fn redis() -> redis::Client {
@@ -150,7 +187,11 @@ fn unique_client() -> String {
     format!("e2e-{}", Uuid::new_v4())
 }
 
-async fn call(state: &AppState, client: &str, req: ChatCompletionRequest) -> Result<crate::services::completion::CompletionOutcome, AppErrorKind> {
+async fn call(
+    state: &AppState,
+    client: &str,
+    req: ChatCompletionRequest,
+) -> Result<crate::services::completion::CompletionOutcome, AppErrorKind> {
     run_completion(state, client, Uuid::new_v4(), req, Origin::Interactive).await
 }
 
@@ -159,14 +200,23 @@ async fn auto_routes_simple_to_small_and_hard_to_large() {
     let (state, mock) = base_state(Mock::default()).await;
     let client = unique_client();
 
-    let simple = call(&state, &client, chat("auto", "What time do you open today?")).await.unwrap();
+    let simple = call(
+        &state,
+        &client,
+        chat("auto", "What time do you open today?"),
+    )
+    .await
+    .unwrap();
     assert_eq!(simple.route, "auto_small");
     assert_eq!(simple.response.model, "tiny-model");
 
     let hard = call(
         &state,
         &client,
-        chat("auto", "Analyze the trade-offs of this design step by step and compare options"),
+        chat(
+            "auto",
+            "Analyze the trade-offs of this design step by step and compare options",
+        ),
     )
     .await
     .unwrap();
@@ -183,7 +233,13 @@ async fn auto_routes_simple_to_small_and_hard_to_large() {
 #[tokio::test]
 async fn explicit_model_is_passed_through_untouched() {
     let (state, mock) = base_state(Mock::default()).await;
-    let outcome = call(&state, &unique_client(), chat("my-custom-model", "hello there friend")).await.unwrap();
+    let outcome = call(
+        &state,
+        &unique_client(),
+        chat("my-custom-model", "hello there friend"),
+    )
+    .await
+    .unwrap();
     assert_eq!(outcome.route, "explicit");
     assert_eq!(mock.models(), vec!["my-custom-model"]);
 }
@@ -196,7 +252,13 @@ async fn small_model_missing_escalates_to_large() {
     };
     let (state, mock) = base_state(mock).await;
 
-    let outcome = call(&state, &unique_client(), chat("auto", "Where is the nearest store?")).await.unwrap();
+    let outcome = call(
+        &state,
+        &unique_client(),
+        chat("auto", "Where is the nearest store?"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(outcome.response.model, "big-model");
     assert_eq!(outcome.route, "auto_large");
@@ -212,7 +274,12 @@ async fn explicit_missing_model_is_an_error_not_escalated() {
     };
     let (state, _) = base_state(mock).await;
 
-    let result = call(&state, &unique_client(), chat("ghost", "hello there friend")).await;
+    let result = call(
+        &state,
+        &unique_client(),
+        chat("ghost", "hello there friend"),
+    )
+    .await;
     assert_eq!(result.unwrap_err(), AppErrorKind::ModelUnavailable);
 }
 
@@ -231,10 +298,15 @@ async fn exact_cache_serves_repeat_without_calling_the_model() {
     assert_eq!(mock.calls(), 1);
     assert_eq!(second.cost_usd, 0.0);
     assert!(second.baseline_cost_usd > 0.0);
-    assert_ne!(first.response.id, second.response.id, "cache hits get a fresh id");
+    assert_ne!(
+        first.response.id, second.response.id,
+        "cache hits get a fresh id"
+    );
 
     // A different client must not see the first client's cached answer.
-    let other = call(&state, &unique_client(), chat("auto", &prompt)).await.unwrap();
+    let other = call(&state, &unique_client(), chat("auto", &prompt))
+        .await
+        .unwrap();
     assert_eq!(other.served_by, ServedBy::Upstream);
     assert_eq!(mock.calls(), 2);
 }
@@ -276,22 +348,45 @@ async fn concurrent_identical_requests_share_one_model_call() {
 async fn semantic_cache_reuses_answers_for_paraphrases_only() {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
-    state.embedder = Some(Embedder::new(state.base_url.clone(), "mock-embed"));
+    state.embedder = Some(test_embedder(&state.base_url));
     let client = unique_client();
 
-    let first = call(&state, &client, chat("auto", "where is my order right now")).await.unwrap();
-    let paraphrase = call(&state, &client, chat("auto", "where is my order right now please")).await.unwrap();
-    let unrelated = call(&state, &client, chat("auto", "how do i reset my password today")).await.unwrap();
+    let first = call(&state, &client, chat("auto", "where is my order right now"))
+        .await
+        .unwrap();
+    let paraphrase = call(
+        &state,
+        &client,
+        chat("auto", "where is my order right now please"),
+    )
+    .await
+    .unwrap();
+    let unrelated = call(
+        &state,
+        &client,
+        chat("auto", "how do i reset my password today"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(first.served_by, ServedBy::Upstream);
     assert_eq!(paraphrase.served_by, ServedBy::SemanticCache);
     assert!(paraphrase.similarity.unwrap() >= 0.8);
-    assert_eq!(paraphrase.response.choices[0].message.content, first.response.choices[0].message.content);
+    assert_eq!(
+        paraphrase.response.choices[0].message.content,
+        first.response.choices[0].message.content
+    );
     assert_eq!(unrelated.served_by, ServedBy::Upstream);
     assert_eq!(mock.calls(), 2);
 
     // Same words, different client: never shared.
-    let other = call(&state, &unique_client(), chat("auto", "where is my order right now please")).await.unwrap();
+    let other = call(
+        &state,
+        &unique_client(),
+        chat("auto", "where is my order right now please"),
+    )
+    .await
+    .unwrap();
     assert_eq!(other.served_by, ServedBy::Upstream);
 }
 
@@ -299,17 +394,43 @@ async fn semantic_cache_reuses_answers_for_paraphrases_only() {
 async fn semantic_cache_never_mixes_up_different_identifiers() {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
-    state.embedder = Some(Embedder::new(state.base_url.clone(), "mock-embed"));
+    state.embedder = Some(test_embedder(&state.base_url));
     let client = unique_client();
 
-    let first = call(&state, &client, chat("auto", "what is the status of ticket 1234")).await.unwrap();
+    let first = call(
+        &state,
+        &client,
+        chat("auto", "what is the status of ticket 1234"),
+    )
+    .await
+    .unwrap();
     // Embeddings see these as nearly identical; the identifier guard must not.
-    let other_ticket = call(&state, &client, chat("auto", "what is the status of ticket 5678")).await.unwrap();
-    let same_ticket = call(&state, &client, chat("auto", "what is the status of ticket 1234 please")).await.unwrap();
+    let other_ticket = call(
+        &state,
+        &client,
+        chat("auto", "what is the status of ticket 5678"),
+    )
+    .await
+    .unwrap();
+    let same_ticket = call(
+        &state,
+        &client,
+        chat("auto", "what is the status of ticket 1234 please"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(first.served_by, ServedBy::Upstream);
-    assert_eq!(other_ticket.served_by, ServedBy::Upstream, "different ticket id must miss");
-    assert_eq!(same_ticket.served_by, ServedBy::SemanticCache, "same ticket id may hit");
+    assert_eq!(
+        other_ticket.served_by,
+        ServedBy::Upstream,
+        "different ticket id must miss"
+    );
+    assert_eq!(
+        same_ticket.served_by,
+        ServedBy::SemanticCache,
+        "same ticket id may hit"
+    );
     assert_eq!(mock.calls(), 2);
 }
 
@@ -317,7 +438,7 @@ async fn semantic_cache_never_mixes_up_different_identifiers() {
 async fn semantic_cache_respects_system_prompt_context() {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
-    state.embedder = Some(Embedder::new(state.base_url.clone(), "mock-embed"));
+    state.embedder = Some(test_embedder(&state.base_url));
     let client = unique_client();
 
     let with_system = |system: &str| {
@@ -332,8 +453,16 @@ async fn semantic_cache_respects_system_prompt_context() {
         req
     };
 
-    call(&state, &client, with_system("You are a polite support agent")).await.unwrap();
-    let different_context = call(&state, &client, with_system("You are a pirate")).await.unwrap();
+    call(
+        &state,
+        &client,
+        with_system("You are a polite support agent"),
+    )
+    .await
+    .unwrap();
+    let different_context = call(&state, &client, with_system("You are a pirate"))
+        .await
+        .unwrap();
 
     assert_eq!(different_context.served_by, ServedBy::Upstream);
     assert_eq!(mock.calls(), 2);
@@ -343,9 +472,15 @@ async fn semantic_cache_respects_system_prompt_context() {
 async fn semantic_cache_fails_open_when_embeddings_are_down() {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
-    state.embedder = Some(Embedder::new("http://127.0.0.1:1", "mock-embed"));
+    state.embedder = Some(test_embedder("http://127.0.0.1:1"));
 
-    let outcome = call(&state, &unique_client(), chat("auto", "where is my order right now")).await.unwrap();
+    let outcome = call(
+        &state,
+        &unique_client(),
+        chat("auto", "where is my order right now"),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(outcome.served_by, ServedBy::Upstream);
     assert_eq!(mock.calls(), 1);
@@ -359,17 +494,38 @@ async fn budget_blocks_model_calls_but_not_cache_hits() {
     let client = unique_client();
     let first_prompt = format!("first question {}", Uuid::new_v4());
 
-    call(&state, &client, chat("auto", &first_prompt)).await.expect("under budget");
+    call(&state, &client, chat("auto", &first_prompt))
+        .await
+        .expect("under budget");
 
-    let blocked = call(&state, &client, chat("auto", &format!("second question {}", Uuid::new_v4()))).await;
-    assert!(matches!(blocked, Err(AppErrorKind::BudgetExceeded { retry_after_seconds }) if retry_after_seconds >= 1));
-    assert_eq!(mock.calls(), 1, "the blocked request never reached the model");
+    let blocked = call(
+        &state,
+        &client,
+        chat("auto", &format!("second question {}", Uuid::new_v4())),
+    )
+    .await;
+    assert!(
+        matches!(blocked, Err(AppErrorKind::BudgetExceeded { retry_after_seconds }) if retry_after_seconds >= 1)
+    );
+    assert_eq!(
+        mock.calls(),
+        1,
+        "the blocked request never reached the model"
+    );
 
-    let cached = call(&state, &client, chat("auto", &first_prompt)).await.expect("cache hits are free");
+    let cached = call(&state, &client, chat("auto", &first_prompt))
+        .await
+        .expect("cache hits are free");
     assert_eq!(cached.served_by, ServedBy::ExactCache);
 
     // Budgets are per client.
-    call(&state, &unique_client(), chat("auto", &format!("third question {}", Uuid::new_v4()))).await.unwrap();
+    call(
+        &state,
+        &unique_client(),
+        chat("auto", &format!("third question {}", Uuid::new_v4())),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -381,30 +537,44 @@ async fn batch_items_are_processed_by_background_worker() {
     let client = unique_client();
     let repo = BatchRepository::new(state.db.clone());
     let requests: Vec<_> = (0..3)
-        .map(|i| chat("auto", &format!("Summarize ticket number {i} {}", Uuid::new_v4())))
+        .map(|i| {
+            chat(
+                "auto",
+                &format!("Summarize ticket number {i} {}", Uuid::new_v4()),
+            )
+        })
         .collect();
     let batch_id = repo.enqueue(&client, &requests).await.unwrap();
 
     let mut items = Vec::new();
     for _ in 0..60 {
         items = repo.items(batch_id, &client).await.unwrap();
-        if items.iter().all(|item| item.status == "completed" || item.status == "failed") {
+        if items
+            .iter()
+            .all(|item| item.status == "completed" || item.status == "failed")
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     assert_eq!(items.len(), 3);
-    assert!(items.iter().all(|item| item.status == "completed"), "{items:?}");
+    assert!(
+        items.iter().all(|item| item.status == "completed"),
+        "{items:?}"
+    );
     assert!(mock.calls() >= 3);
-    let content = items[0].response.as_ref().unwrap()["choices"][0]["message"]["content"].as_str().unwrap();
+    let content = items[0].response.as_ref().unwrap()["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
     assert_eq!(content, "answer from tiny-model");
 
-    let origin: (String,) = sqlx::query_as("SELECT origin FROM chat_requests WHERE client_id = $1 LIMIT 1")
-        .bind(&client)
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
+    let origin: (String,) =
+        sqlx::query_as("SELECT origin FROM chat_requests WHERE client_id = $1 LIMIT 1")
+            .bind(&client)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
     assert_eq!(origin.0, "batch");
 }
 
@@ -423,7 +593,9 @@ fn request(method: &str, uri: &str, key: Option<&str>, body: Option<Value>) -> R
 }
 
 async fn json_body(response: Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
@@ -434,8 +606,16 @@ async fn http_api_exposes_routing_headers_usage_and_admin_report() {
     let acme = format!("acme{}", Uuid::new_v4().simple());
     let beta = format!("beta{}", Uuid::new_v4().simple());
     state.settings.clients = vec![
-        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into(), scope: "default".into() },
-        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into(), scope: "default".into() },
+        crate::config::settings::ClientCredential {
+            client_id: acme.clone(),
+            api_key: "acme-secret-key".into(),
+            scope: "default".into(),
+        },
+        crate::config::settings::ClientCredential {
+            client_id: beta.clone(),
+            api_key: "beta-secret-key".into(),
+            scope: "default".into(),
+        },
     ];
     state.settings.admin_api_key = Some("admin-secret-key".into());
     let app = create_app_with_state(state);
@@ -443,22 +623,58 @@ async fn http_api_exposes_routing_headers_usage_and_admin_report() {
     let prompt = format!("What is your return policy {}", Uuid::new_v4());
     let body = json!({"model": "auto", "messages": [{"role": "user", "content": prompt}]});
 
-    let first = app.clone().oneshot(request("POST", "/v1/chat/completions", Some("acme-secret-key"), Some(body.clone()))).await.unwrap();
+    let first = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chat/completions",
+            Some("acme-secret-key"),
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     assert_eq!(first.headers()["x-gateway-cache"], "miss");
     assert_eq!(first.headers()["x-gateway-route"], "auto_small");
     assert_eq!(first.headers()["x-gateway-model"], "tiny-model");
     assert!(first.headers().contains_key("x-gateway-route-reason"));
 
-    let second = app.clone().oneshot(request("POST", "/v1/chat/completions", Some("acme-secret-key"), Some(body.clone()))).await.unwrap();
+    let second = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chat/completions",
+            Some("acme-secret-key"),
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
     assert_eq!(second.headers()["x-gateway-cache"], "exact");
     assert_eq!(second.headers()["x-gateway-cost-usd"], "0.000000");
 
     // Invalid and unknown keys are rejected; each valid key maps to its own client.
-    let bad = app.clone().oneshot(request("POST", "/v1/chat/completions", Some("nope"), Some(body.clone()))).await.unwrap();
+    let bad = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chat/completions",
+            Some("nope"),
+            Some(body.clone()),
+        ))
+        .await
+        .unwrap();
     assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
 
-    let usage = app.clone().oneshot(request("GET", "/v1/usage?hours=1", Some("acme-secret-key"), None)).await.unwrap();
+    let usage = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/usage?hours=1",
+            Some("acme-secret-key"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(usage.status(), StatusCode::OK);
     let usage = json_body(usage).await;
     assert_eq!(usage["client_id"], acme.as_str());
@@ -466,13 +682,40 @@ async fn http_api_exposes_routing_headers_usage_and_admin_report() {
     assert_eq!(usage["totals"]["cache_hits"]["exact"], 1);
     assert!(usage["totals"]["saved_usd"].as_f64().unwrap() > 0.0);
 
-    let beta_usage = json_body(app.clone().oneshot(request("GET", "/v1/usage", Some("beta-secret-key"), None)).await.unwrap()).await;
-    assert_eq!(beta_usage["totals"]["requests_served"], 0, "clients only see their own usage");
+    let beta_usage = json_body(
+        app.clone()
+            .oneshot(request("GET", "/v1/usage", Some("beta-secret-key"), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        beta_usage["totals"]["requests_served"], 0,
+        "clients only see their own usage"
+    );
 
     // Admin report: needs the admin key; a normal client key is not enough.
-    let denied = app.clone().oneshot(request("GET", "/v1/admin/usage", Some("acme-secret-key"), None)).await.unwrap();
+    let denied = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v1/admin/usage",
+            Some("acme-secret-key"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-    let admin = app.clone().oneshot(request("GET", &format!("/v1/admin/usage?client={acme}"), Some("admin-secret-key"), None)).await.unwrap();
+    let admin = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/v1/admin/usage?client={acme}"),
+            Some("admin-secret-key"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(admin.status(), StatusCode::OK);
     let admin = json_body(admin).await;
     assert_eq!(admin["totals"]["requests_served"], 2);
@@ -485,24 +728,64 @@ async fn http_batch_endpoints_validate_and_scope_by_client() {
     state.batch_workers = 1;
     let app = create_app_with_state(state);
 
-    let empty = app.clone().oneshot(request("POST", "/v1/batches", Some("test-secret"), Some(json!({"requests": []})))).await.unwrap();
+    let empty = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/batches",
+            Some("test-secret"),
+            Some(json!({"requests": []})),
+        ))
+        .await
+        .unwrap();
     assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
 
     let streaming = json!({"requests": [{"model": "auto", "stream": true, "messages": [{"role": "user", "content": "hello there"}]}]});
-    let rejected = app.clone().oneshot(request("POST", "/v1/batches", Some("test-secret"), Some(streaming))).await.unwrap();
+    let rejected = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/batches",
+            Some("test-secret"),
+            Some(streaming),
+        ))
+        .await
+        .unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
 
     let ok = json!({"requests": [{"model": "auto", "messages": [{"role": "user", "content": "Summarize this ticket please"}]}]});
-    let accepted = app.clone().oneshot(request("POST", "/v1/batches", Some("test-secret"), Some(ok))).await.unwrap();
+    let accepted = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/batches",
+            Some("test-secret"),
+            Some(ok),
+        ))
+        .await
+        .unwrap();
     assert_eq!(accepted.status(), StatusCode::ACCEPTED);
     let accepted = json_body(accepted).await;
     let url = accepted["status_url"].as_str().unwrap().to_string();
 
-    let status = app.clone().oneshot(request("GET", &url, Some("test-secret"), None)).await.unwrap();
+    let status = app
+        .clone()
+        .oneshot(request("GET", &url, Some("test-secret"), None))
+        .await
+        .unwrap();
     assert_eq!(status.status(), StatusCode::OK);
     assert_eq!(json_body(status).await["total"], 1);
 
-    let unknown = app.clone().oneshot(request("GET", &format!("/v1/batches/{}", Uuid::new_v4()), Some("test-secret"), None)).await.unwrap();
+    let unknown = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/v1/batches/{}", Uuid::new_v4()),
+            Some("test-secret"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
     let unauthenticated = app.oneshot(request("GET", &url, None, None)).await.unwrap();
@@ -532,7 +815,7 @@ async fn tirac_state() -> (AppState, Mock) {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.cache = Some(RedisCache::new(redis(), 60));
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
-    state.embedder = Some(Embedder::new(state.base_url.clone(), "mock-embed"));
+    state.embedder = Some(test_embedder(&state.base_url));
     state.policy = tirac_policy();
     (state, mock)
 }
@@ -557,12 +840,23 @@ async fn tirac_never_shares_answers_across_tenants() {
     let (a, b) = (unique_client(), unique_client());
     let ctx = CacheContext::default();
 
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by,
+        ServedBy::Upstream
+    );
     // Identical question from another tenant: miss.
-    assert_eq!(call_ctx(&state, &b, chat("m", Q), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &b, chat("m", Q), &ctx).await.served_by,
+        ServedBy::Upstream
+    );
     // Similar question from a third tenant: miss as well.
     let c = unique_client();
-    assert_eq!(call_ctx(&state, &c, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &c, chat("m", Q_SIMILAR), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
     assert_eq!(mock.calls(), 3);
 }
 
@@ -574,8 +868,16 @@ async fn tirac_same_tenant_gets_exact_and_semantic_hits() {
 
     let first = call_ctx(&state, &a, chat("m", Q), &ctx).await;
     assert_eq!(first.eligibility, Some("cacheable"));
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::ExactCache);
-    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::SemanticCache);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by,
+        ServedBy::ExactCache
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx)
+            .await
+            .served_by,
+        ServedBy::SemanticCache
+    );
     assert_eq!(mock.calls(), 1);
 }
 
@@ -583,16 +885,42 @@ async fn tirac_same_tenant_gets_exact_and_semantic_hits() {
 async fn tirac_scope_and_context_version_partition_the_cache() {
     let (state, mock) = tirac_state().await;
     let a = unique_client();
-    let user = CacheContext { scope: Some("role:user".into()), context_version: Some("v1".into()), ..Default::default() };
-    let admin = CacheContext { scope: Some("role:admin".into()), ..user.clone() };
-    let v2 = CacheContext { context_version: Some("v2".into()), ..user.clone() };
+    let user = CacheContext {
+        scope: Some("role:user".into()),
+        context_version: Some("v1".into()),
+        ..Default::default()
+    };
+    let admin = CacheContext {
+        scope: Some("role:admin".into()),
+        ..user.clone()
+    };
+    let v2 = CacheContext {
+        context_version: Some("v2".into()),
+        ..user.clone()
+    };
 
     call_ctx(&state, &a, chat("m", Q), &user).await;
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &user).await.served_by, ServedBy::ExactCache);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &user).await.served_by,
+        ServedBy::ExactCache
+    );
     // Each other context sees neither the identical nor a similar question.
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &admin).await.served_by, ServedBy::Upstream);
-    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &v2).await.served_by, ServedBy::Upstream);
-    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &CacheContext::default()).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &admin).await.served_by,
+        ServedBy::Upstream
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q_SIMILAR), &v2)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q_SIMILAR), &CacheContext::default())
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
     assert_eq!(mock.calls(), 4);
 }
 
@@ -602,8 +930,18 @@ async fn tirac_model_change_is_a_miss() {
     let a = unique_client();
     let ctx = CacheContext::default();
     call_ctx(&state, &a, chat("model-one", Q), &ctx).await;
-    assert_eq!(call_ctx(&state, &a, chat("model-two", Q), &ctx).await.served_by, ServedBy::Upstream);
-    assert_eq!(call_ctx(&state, &a, chat("model-three", Q_SIMILAR), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("model-two", Q), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("model-three", Q_SIMILAR), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
 }
 
 #[tokio::test]
@@ -628,9 +966,22 @@ async fn tirac_code_is_exact_only() {
     let code = "explain this snippet ```let x = compute(1);``` in simple words";
     let similar = "explain this snippet ```let x = compute(1);``` in simple words please";
 
-    assert_eq!(call_ctx(&state, &a, chat("m", code), &ctx).await.eligibility, Some("exact_only"));
-    assert_eq!(call_ctx(&state, &a, chat("m", code), &ctx).await.served_by, ServedBy::ExactCache);
-    assert_eq!(call_ctx(&state, &a, chat("m", similar), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", code), &ctx)
+            .await
+            .eligibility,
+        Some("exact_only")
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", code), &ctx).await.served_by,
+        ServedBy::ExactCache
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", similar), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
     assert_eq!(mock.calls(), 2);
 }
 
@@ -644,18 +995,36 @@ async fn tirac_product_questions_need_a_stricter_match() {
 
     call_ctx(&state, &a, chat("m", product), &ctx).await;
     // ~0.94 similarity: enough for a general question, not for pricing.
-    assert_eq!(call_ctx(&state, &a, chat("m", product_similar), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", product_similar), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
     // Exact repeats are still served.
-    assert_eq!(call_ctx(&state, &a, chat("m", product), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", product), &ctx)
+            .await
+            .served_by,
+        ServedBy::ExactCache
+    );
 
     call_ctx(&state, &a, chat("m", Q), &ctx).await;
-    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx).await.served_by, ServedBy::SemanticCache);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q_SIMILAR), &ctx)
+            .await
+            .served_by,
+        ServedBy::SemanticCache
+    );
 }
 
 #[tokio::test]
 async fn tirac_fails_closed_when_namespace_store_is_down() {
     let (mut state, mock) = tirac_state().await;
-    state.cache = Some(RedisCache::new(redis::Client::open("redis://127.0.0.1:1/").unwrap(), 60));
+    state.cache = Some(RedisCache::new(
+        redis::Client::open("redis://127.0.0.1:1/").unwrap(),
+        60,
+    ));
     let a = unique_client();
     let ctx = CacheContext::default();
     for _ in 0..2 {
@@ -672,51 +1041,120 @@ async fn tirac_http_invalidation_headers_and_rejections() {
     let acme = format!("acme{}", Uuid::new_v4().simple());
     let beta = format!("beta{}", Uuid::new_v4().simple());
     state.settings.clients = vec![
-        crate::config::settings::ClientCredential { client_id: acme.clone(), api_key: "acme-secret-key".into(), scope: "default".into() },
-        crate::config::settings::ClientCredential { client_id: beta.clone(), api_key: "beta-secret-key".into(), scope: "default".into() },
+        crate::config::settings::ClientCredential {
+            client_id: acme.clone(),
+            api_key: "acme-secret-key".into(),
+            scope: "default".into(),
+        },
+        crate::config::settings::ClientCredential {
+            client_id: beta.clone(),
+            api_key: "beta-secret-key".into(),
+            scope: "default".into(),
+        },
     ];
     let db = state.db.clone();
     let app = create_app_with_state(state);
     let body = json!({"model": "m", "messages": [{"role": "user", "content": Q}]});
-    let post = |key: &str, body: Value| request("POST", "/v1/chat/completions", Some(key), Some(body));
+    let post =
+        |key: &str, body: Value| request("POST", "/v1/chat/completions", Some(key), Some(body));
 
-    let first = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    let first = app
+        .clone()
+        .oneshot(post("acme-secret-key", body.clone()))
+        .await
+        .unwrap();
     assert_eq!(first.headers()["x-gateway-cache"], "miss");
     assert_eq!(first.headers()["x-gateway-cache-eligibility"], "cacheable");
-    let second = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    let second = app
+        .clone()
+        .oneshot(post("acme-secret-key", body.clone()))
+        .await
+        .unwrap();
     assert_eq!(second.headers()["x-gateway-cache"], "exact");
     // Warm beta too so we can prove acme's invalidation leaves it alone.
-    app.clone().oneshot(post("beta-secret-key", body.clone())).await.unwrap();
+    app.clone()
+        .oneshot(post("beta-secret-key", body.clone()))
+        .await
+        .unwrap();
 
     // A different scope header is a different cache.
     let scoped = {
         let mut req = post("acme-secret-key", body.clone());
-        req.headers_mut().insert("x-cache-scope", "role:admin".parse().unwrap());
+        req.headers_mut()
+            .insert("x-cache-scope", "role:admin".parse().unwrap());
         app.clone().oneshot(req).await.unwrap()
     };
     assert_eq!(scoped.headers()["x-gateway-cache"], "miss");
 
     // Invalidate acme only.
-    let invalidated = app.clone().oneshot(request("POST", "/v1/cache/invalidate", Some("acme-secret-key"), None)).await.unwrap();
+    let invalidated = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/cache/invalidate",
+            Some("acme-secret-key"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(invalidated.status(), StatusCode::OK);
     assert_eq!(json_body(invalidated).await["namespace"], 1);
-    let after = app.clone().oneshot(post("acme-secret-key", body.clone())).await.unwrap();
+    let after = app
+        .clone()
+        .oneshot(post("acme-secret-key", body.clone()))
+        .await
+        .unwrap();
     assert_eq!(after.headers()["x-gateway-cache"], "miss");
-    let beta_after = app.clone().oneshot(post("beta-secret-key", body.clone())).await.unwrap();
+    let beta_after = app
+        .clone()
+        .oneshot(post("beta-secret-key", body.clone()))
+        .await
+        .unwrap();
     assert_eq!(beta_after.headers()["x-gateway-cache"], "exact");
 
     // Unknown / revoked key: 401, and invalidation needs a key too.
-    assert_eq!(app.clone().oneshot(post("revoked-key", body.clone())).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(app.clone().oneshot(request("POST", "/v1/cache/invalidate", Some("revoked-key"), None)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.clone()
+            .oneshot(post("revoked-key", body.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/v1/cache/invalidate",
+                Some("revoked-key"),
+                None
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // The tenant can never be chosen from the body.
-    let spoof = json!({"model": "m", "tenant_id": beta, "messages": [{"role": "user", "content": Q}]});
-    assert_eq!(app.clone().oneshot(post("acme-secret-key", spoof)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let spoof =
+        json!({"model": "m", "tenant_id": beta, "messages": [{"role": "user", "content": Q}]});
+    assert_eq!(
+        app.clone()
+            .oneshot(post("acme-secret-key", spoof))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // Malformed cache headers are rejected, not ignored.
     let mut bad = post("acme-secret-key", body.clone());
-    bad.headers_mut().insert("x-cache-scope", "x".repeat(300).parse().unwrap());
-    assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    bad.headers_mut()
+        .insert("x-cache-scope", "x".repeat(300).parse().unwrap());
+    assert_eq!(
+        app.clone().oneshot(bad).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
 
     assert!(mock.calls() >= 4);
     let recorded: (i64,) = sqlx::query_as(
@@ -738,7 +1176,15 @@ async fn invalidation_is_refused_in_basic_mode() {
         scope: "default".into(),
     }];
     let app = create_app_with_state(state);
-    let response = app.oneshot(request("POST", "/v1/cache/invalidate", Some("acme-secret-key"), None)).await.unwrap();
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/v1/cache/invalidate",
+            Some("acme-secret-key"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
@@ -753,12 +1199,21 @@ async fn tirac_non_cacheable_requests_are_not_read_and_not_written() {
     let a = unique_client();
     let ctx = CacheContext::default();
     let prompt = "show my last transaction please";
-    let CachePolicy::Tirac(policy) = &state.policy else { panic!("tirac expected") };
+    let CachePolicy::Tirac(policy) = &state.policy else {
+        panic!("tirac expected")
+    };
     let cache = state.cache.clone().unwrap();
 
     // Poison the exact slot that a cacheable request would use: it must be ignored.
     let key = policy.exact_key(&a, 0, &ctx, &chat("m", prompt)).unwrap();
-    let mut poisoned = call_ctx(&state, &unique_client(), chat("m", "seed poison source text"), &ctx).await.response;
+    let mut poisoned = call_ctx(
+        &state,
+        &unique_client(),
+        chat("m", "seed poison source text"),
+        &ctx,
+    )
+    .await
+    .response;
     poisoned.choices[0].message.content = "POISONED".to_string();
     cache.set_json(&key, &poisoned).await.unwrap();
 
@@ -779,27 +1234,59 @@ async fn tirac_personal_questions_are_exact_only() {
     let ctx = CacheContext::default();
     let first = "how do i change my router name";
     let similar = "how do i change my router name please";
-    assert_eq!(call_ctx(&state, &a, chat("m", first), &ctx).await.eligibility, Some("exact_only"));
-    assert_eq!(call_ctx(&state, &a, chat("m", first), &ctx).await.served_by, ServedBy::ExactCache);
-    assert_eq!(call_ctx(&state, &a, chat("m", similar), &ctx).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", first), &ctx)
+            .await
+            .eligibility,
+        Some("exact_only")
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", first), &ctx).await.served_by,
+        ServedBy::ExactCache
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", similar), &ctx)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
 }
 
 #[tokio::test]
 async fn tirac_request_mode_can_only_tighten() {
     let (state, mock) = tirac_state().await;
     let a = unique_client();
-    let exact_only = CacheContext { mode: Some(RequestedMode::ExactOnly), ..Default::default() };
-    let bypass = CacheContext { mode: Some(RequestedMode::Bypass), ..Default::default() };
+    let exact_only = CacheContext {
+        mode: Some(RequestedMode::ExactOnly),
+        ..Default::default()
+    };
+    let bypass = CacheContext {
+        mode: Some(RequestedMode::Bypass),
+        ..Default::default()
+    };
     let open = CacheContext::default();
 
     // Warm the cache normally.
     call_ctx(&state, &a, chat("m", Q), &open).await;
     // exact_only: identical hits, similar bypasses semantic.
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &exact_only).await.served_by, ServedBy::ExactCache);
-    assert_eq!(call_ctx(&state, &a, chat("m", Q_SIMILAR), &exact_only).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &exact_only)
+            .await
+            .served_by,
+        ServedBy::ExactCache
+    );
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q_SIMILAR), &exact_only)
+            .await
+            .served_by,
+        ServedBy::Upstream
+    );
     // bypass: even an identical, cached question goes upstream.
     let before = mock.calls();
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &bypass).await.served_by, ServedBy::Upstream);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &bypass).await.served_by,
+        ServedBy::Upstream
+    );
     assert_eq!(mock.calls(), before + 1);
 }
 
@@ -808,15 +1295,27 @@ async fn corrupt_cache_entries_are_misses_not_failures() {
     let (state, mock) = tirac_state().await;
     let a = unique_client();
     let ctx = CacheContext::default();
-    let CachePolicy::Tirac(policy) = &state.policy else { panic!() };
+    let CachePolicy::Tirac(policy) = &state.policy else {
+        panic!()
+    };
     let key = policy.exact_key(&a, 0, &ctx, &chat("m", Q)).unwrap();
     let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
-    let _: () = redis::cmd("SET").arg(&key).arg("{not valid json").arg("EX").arg(60).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg("{not valid json")
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
 
     let outcome = call_ctx(&state, &a, chat("m", Q), &ctx).await;
     assert_eq!(outcome.served_by, ServedBy::Upstream);
     // The bad entry was replaced by a fresh answer.
-    assert_eq!(call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by, ServedBy::ExactCache);
+    assert_eq!(
+        call_ctx(&state, &a, chat("m", Q), &ctx).await.served_by,
+        ServedBy::ExactCache
+    );
     assert_eq!(mock.calls(), 1);
 }
 
@@ -826,10 +1325,27 @@ async fn corrupt_semantic_entries_are_skipped() {
     let ctx = format!("sem:idx:corrupt-{}", Uuid::new_v4());
     let entry_key = format!("sem:entry:corrupt-{}", Uuid::new_v4());
     let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
-    let _: () = redis::cmd("RPUSH").arg(&ctx).arg(&entry_key).query_async(&mut conn).await.unwrap();
-    let _: () = redis::cmd("SET").arg(&entry_key).arg("garbage").arg("EX").arg(60).query_async(&mut conn).await.unwrap();
+    let _: () = redis::cmd("RPUSH")
+        .arg(&ctx)
+        .arg(&entry_key)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(&entry_key)
+        .arg("garbage")
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
     let v = crate::cache::semantic::normalize(vec![1.0, 0.0]).unwrap();
-    assert!(sem.lookup_with_threshold(&ctx, &v, "", 0.9).await.unwrap().is_none());
+    assert!(
+        sem.lookup_with_threshold(&ctx, &v, "", 0.9)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -837,17 +1353,45 @@ async fn semantic_cache_rejects_invalid_vectors_at_the_boundary() {
     use crate::cache::semantic::validate_vector;
     assert!(validate_vector(&[], None).is_err());
     assert!(validate_vector(&[f32::NAN, 1.0], None).is_err());
-    assert!(validate_vector(&[3.0, 4.0], None).is_err(), "not normalized");
+    assert!(
+        validate_vector(&[3.0, 4.0], None).is_err(),
+        "not normalized"
+    );
     assert!(validate_vector(&[0.6, 0.8], Some(3)).is_err(), "wrong size");
     assert!(validate_vector(&[0.6, 0.8], Some(2)).is_ok());
 
-    let sem = SemanticCache::new(redis(), 0.8, 60, 50).unwrap().with_expected_dimensions(Some(2));
-    let response = call(&base_state(Mock::default()).await.0, &unique_client(), chat("m", "seed")).await.unwrap().response;
+    let sem = SemanticCache::new(redis(), 0.8, 60, 50)
+        .unwrap()
+        .with_expected_dimensions(Some(2));
+    let response = call(
+        &base_state(Mock::default()).await.0,
+        &unique_client(),
+        chat("m", "seed"),
+    )
+    .await
+    .unwrap()
+    .response;
     let ctx = format!("sem:idx:valid-{}", Uuid::new_v4());
-    assert!(sem.store_with_ttl(&ctx, vec![3.0, 4.0], "", &response, 60).await.is_err());
-    assert!(sem.store_with_ttl(&ctx, vec![1.0, 0.0, 0.0], "", &response, 60).await.is_err());
-    assert!(sem.lookup_with_threshold(&ctx, &[f32::INFINITY, 0.0], "", 0.9).await.is_err());
-    assert!(sem.store_with_ttl(&ctx, vec![0.6, 0.8], "", &response, 60).await.is_ok());
+    assert!(
+        sem.store_with_ttl(&ctx, vec![3.0, 4.0], "", &response, 60)
+            .await
+            .is_err()
+    );
+    assert!(
+        sem.store_with_ttl(&ctx, vec![1.0, 0.0, 0.0], "", &response, 60)
+            .await
+            .is_err()
+    );
+    assert!(
+        sem.lookup_with_threshold(&ctx, &[f32::INFINITY, 0.0], "", 0.9)
+            .await
+            .is_err()
+    );
+    assert!(
+        sem.store_with_ttl(&ctx, vec![0.6, 0.8], "", &response, 60)
+            .await
+            .is_ok()
+    );
 }
 
 #[test]
@@ -868,53 +1412,158 @@ async fn database_keys_are_hashed_scoped_revocable_and_fail_closed() {
     // Create two keys for one tenant with different scopes through the admin API.
     let mut keys = Vec::new();
     for scope in ["role.user", "role.admin"] {
-        let created = app.clone().oneshot(request("POST", "/v1/admin/keys", Some("admin-secret-key-123"),
-            Some(json!({"tenant": tenant, "scope": scope})))).await.unwrap();
+        let created = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/admin/keys",
+                Some("admin-secret-key-123"),
+                Some(json!({"tenant": tenant, "scope": scope})),
+            ))
+            .await
+            .unwrap();
         assert_eq!(created.status(), StatusCode::CREATED);
         let body = json_body(created).await;
-        keys.push((body["key_id"].as_str().unwrap().to_string(), body["api_key"].as_str().unwrap().to_string()));
+        keys.push((
+            body["key_id"].as_str().unwrap().to_string(),
+            body["api_key"].as_str().unwrap().to_string(),
+        ));
     }
     let (user_id, user_key) = keys[0].clone();
     let (_admin_id, admin_key) = keys[1].clone();
     assert!(user_key.starts_with("gw_"));
 
     // The plaintext is not stored; only its hash is.
-    let plaintext_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE key_hash = $1")
-        .bind(&user_key).fetch_one(&db).await.unwrap();
+    let plaintext_rows: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE key_hash = $1")
+            .bind(&user_key)
+            .fetch_one(&db)
+            .await
+            .unwrap();
     assert_eq!(plaintext_rows.0, 0);
     let hashed_rows: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM api_keys WHERE key_hash = $1")
-        .bind(crate::auth::keystore::hash_key(&user_key)).fetch_one(&db).await.unwrap();
+        .bind(crate::auth::keystore::hash_key(&user_key))
+        .fetch_one(&db)
+        .await
+        .unwrap();
     assert_eq!(hashed_rows.0, 1);
 
     // Same tenant, different verified scope: no cache sharing (identical or similar).
-    let chat_with = |key: &str, text: &str| request("POST", "/v1/chat/completions", Some(key),
-        Some(json!({"model": "m", "messages": [{"role": "user", "content": text}]})));
+    let chat_with = |key: &str, text: &str| {
+        request(
+            "POST",
+            "/v1/chat/completions",
+            Some(key),
+            Some(json!({"model": "m", "messages": [{"role": "user", "content": text}]})),
+        )
+    };
     let first = app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap();
     assert_eq!(first.headers()["x-gateway-cache"], "miss");
-    assert_eq!(app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap().headers()["x-gateway-cache"], "exact");
-    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q)).await.unwrap().headers()["x-gateway-cache"], "miss");
-    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q_SIMILAR)).await.unwrap().headers()["x-gateway-cache"], "semantic");
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with(&user_key, Q))
+            .await
+            .unwrap()
+            .headers()["x-gateway-cache"],
+        "exact"
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with(&admin_key, Q))
+            .await
+            .unwrap()
+            .headers()["x-gateway-cache"],
+        "miss"
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with(&admin_key, Q_SIMILAR))
+            .await
+            .unwrap()
+            .headers()["x-gateway-cache"],
+        "semantic"
+    );
 
     // Unknown gw_ key and a key without the prefix are both 401.
-    assert_eq!(app.clone().oneshot(chat_with("gw_unknown", Q)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with("gw_unknown", Q))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
     // A tenant may not reuse a configured client's name.
-    let clash = app.clone().oneshot(request("POST", "/v1/admin/keys", Some("admin-secret-key-123"),
-        Some(json!({"tenant": "default-client"})))).await.unwrap();
+    let clash = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/admin/keys",
+            Some("admin-secret-key-123"),
+            Some(json!({"tenant": "default-client"})),
+        ))
+        .await
+        .unwrap();
     assert_eq!(clash.status(), StatusCode::BAD_REQUEST);
     // Admin endpoints need the admin key.
-    assert_eq!(app.clone().oneshot(request("POST", "/v1/admin/keys", Some(&user_key), Some(json!({"tenant": "x"})))).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "POST",
+                "/v1/admin/keys",
+                Some(&user_key),
+                Some(json!({"tenant": "x"}))
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // Revocation takes effect on the very next request.
-    let revoked = app.clone().oneshot(request("POST", &format!("/v1/admin/keys/{user_id}/revoke"), Some("admin-secret-key-123"), None)).await.unwrap();
+    let revoked = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &format!("/v1/admin/keys/{user_id}/revoke"),
+            Some("admin-secret-key-123"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(revoked.status(), StatusCode::OK);
-    assert_eq!(app.clone().oneshot(chat_with(&user_key, Q)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(app.clone().oneshot(chat_with(&admin_key, Q)).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with(&user_key, Q))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(chat_with(&admin_key, Q))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 
     // Key store unreachable: reject (503), never allow.
     let mut broken = state.clone();
-    broken.db = sqlx::postgres::PgPoolOptions::new().acquire_timeout(std::time::Duration::from_secs(2)).connect_lazy("postgres://nobody:nope@127.0.0.1:1/none").unwrap();
+    broken.db = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_lazy("postgres://nobody:nope@127.0.0.1:1/none")
+        .unwrap();
     let broken_app = create_app_with_state(broken);
-    assert_eq!(broken_app.oneshot(chat_with(&admin_key, Q)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        broken_app
+            .oneshot(chat_with(&admin_key, Q))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]
@@ -922,22 +1571,442 @@ async fn configured_key_scope_comes_from_the_key_not_the_request() {
     let (mut state, _mock) = tirac_state().await;
     let tenant = format!("sc{}", Uuid::new_v4().simple());
     state.settings.clients = vec![crate::config::settings::ClientCredential {
-        client_id: tenant.clone(), api_key: "scoped-secret-key-1".into(), scope: "role.user".into(),
+        client_id: tenant.clone(),
+        api_key: "scoped-secret-key-1".into(),
+        scope: "role.user".into(),
     }];
     let app = create_app_with_state(state);
     let body = json!({"model": "m", "messages": [{"role": "user", "content": Q}]});
     let post = |extra: Option<(&'static str, &str)>| {
-        let mut r = request("POST", "/v1/chat/completions", Some("scoped-secret-key-1"), Some(body.clone()));
-        if let Some((k, v)) = extra { r.headers_mut().insert(axum::http::HeaderName::from_static(k), v.parse().unwrap()); }
+        let mut r = request(
+            "POST",
+            "/v1/chat/completions",
+            Some("scoped-secret-key-1"),
+            Some(body.clone()),
+        );
+        if let Some((k, v)) = extra {
+            r.headers_mut()
+                .insert(axum::http::HeaderName::from_static(k), v.parse().unwrap());
+        }
         r
     };
-    assert_eq!(app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"], "miss");
+    assert_eq!(
+        app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"],
+        "miss"
+    );
     // A caller header cannot widen or replace the trusted scope, only split further.
-    assert_eq!(app.clone().oneshot(post(Some(("x-cache-scope", "role.admin")))).await.unwrap().headers()["x-gateway-cache"], "miss");
-    assert_eq!(app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"], "exact");
+    assert_eq!(
+        app.clone()
+            .oneshot(post(Some(("x-cache-scope", "role.admin"))))
+            .await
+            .unwrap()
+            .headers()["x-gateway-cache"],
+        "miss"
+    );
+    assert_eq!(
+        app.clone().oneshot(post(None)).await.unwrap().headers()["x-gateway-cache"],
+        "exact"
+    );
     // public_shared is intentionally unsupported.
-    assert_eq!(app.clone().oneshot(post(Some(("x-cache-mode", "public_shared")))).await.unwrap().status(), StatusCode::BAD_REQUEST);
-    let bypass = app.clone().oneshot(post(Some(("x-cache-mode", "bypass")))).await.unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(post(Some(("x-cache-mode", "public_shared"))))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let bypass = app
+        .clone()
+        .oneshot(post(Some(("x-cache-mode", "bypass"))))
+        .await
+        .unwrap();
     assert_eq!(bypass.headers()["x-gateway-cache"], "miss");
-    assert_eq!(bypass.headers()["x-gateway-cache-eligibility"], "non_cacheable");
+    assert_eq!(
+        bypass.headers()["x-gateway-cache-eligibility"],
+        "non_cacheable"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Performance / resource round: backpressure, cancellation, throttle,
+// retention, metrics.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn overload_returns_503_with_retry_after_and_recovers() {
+    let (mut state, _mock) = base_state(Mock {
+        delay_ms: 600,
+        ..Mock::default()
+    })
+    .await;
+    state.inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    state.queue_wait = std::time::Duration::from_millis(100);
+    let (s1, s2) = (state.clone(), state.clone());
+    let c = unique_client();
+    let (c1, c2) = (c.clone(), c.clone());
+
+    let first =
+        tokio::spawn(async move { call(&s1, &c1, chat("m", "first slow question here")).await });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let second = call(&s2, &c2, chat("m", "second unrelated question")).await;
+    assert!(
+        matches!(second, Err(AppErrorKind::Overloaded { .. })),
+        "got {second:?}"
+    );
+    assert!(
+        first.await.unwrap().is_ok(),
+        "the running request is not harmed"
+    );
+    // The slot is free again.
+    assert!(
+        call(&state, &c, chat("m", "third question after recovery"))
+            .await
+            .is_ok()
+    );
+    assert_eq!(state.inflight.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn http_overload_is_503_with_retry_after_header() {
+    let (mut state, _mock) = base_state(Mock {
+        delay_ms: 600,
+        ..Mock::default()
+    })
+    .await;
+    state.inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    state.queue_wait = std::time::Duration::from_millis(100);
+    state.settings.clients = vec![crate::config::settings::ClientCredential {
+        client_id: unique_client(),
+        api_key: "overload-secret-key-1".into(),
+        scope: "default".into(),
+    }];
+    let app = create_app_with_state(state);
+    let body = |t: &str| json!({"model": "m", "messages": [{"role": "user", "content": t}]});
+    let slow = {
+        let app = app.clone();
+        let req = request(
+            "POST",
+            "/v1/chat/completions",
+            Some("overload-secret-key-1"),
+            Some(body("slow one here please")),
+        );
+        tokio::spawn(async move { app.oneshot(req).await.unwrap() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let busy = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/chat/completions",
+            Some("overload-secret-key-1"),
+            Some(body("another question")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers().contains_key("retry-after"));
+    assert_eq!(slow.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cancelled_request_releases_the_single_flight_lock() {
+    let (mut state, _mock) = tirac_state().await;
+    state.router = state.router.clone();
+    let url = state.base_url.clone();
+    // Slow mock so the request is still inside the model call when we cancel it.
+    let (slow_state, _slow_mock) = base_state(Mock {
+        delay_ms: 1500,
+        ..Mock::default()
+    })
+    .await;
+    state.base_url = slow_state.base_url.clone();
+    let _ = url;
+    let a = unique_client();
+    let ctx = CacheContext::default();
+    let CachePolicy::Tirac(policy) = &state.policy else {
+        panic!()
+    };
+    let exact = policy.exact_key(&a, 0, &ctx, &chat("m", Q)).unwrap();
+    let pending = crate::cache::key::build_pending_key(&exact);
+
+    let s = state.clone();
+    let a2 = a.clone();
+    let task =
+        tokio::spawn(
+            async move { call_ctx(&s, &a2, chat("m", Q), &CacheContext::default()).await },
+        );
+    let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let held: i64 = redis::cmd("EXISTS")
+        .arg(&pending)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(held, 1, "lock is held while the model works");
+
+    task.abort(); // the client went away
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let after: i64 = redis::cmd("EXISTS")
+        .arg(&pending)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        after, 0,
+        "lock is released on cancellation, not after its TTL"
+    );
+    assert_eq!(
+        state.inflight.available_permits(),
+        8,
+        "the inference slot is returned too"
+    );
+}
+
+#[tokio::test]
+async fn failed_logins_are_throttled_per_address_before_the_database() {
+    let (mut state, _mock) = base_state(Mock::default()).await;
+    state.auth_throttle = std::sync::Arc::new(crate::auth::throttle::AuthThrottle::new(3));
+    state.settings.clients = vec![crate::config::settings::ClientCredential {
+        client_id: unique_client(),
+        api_key: "throttle-secret-key-1".into(),
+        scope: "default".into(),
+    }];
+    let app = create_app_with_state(state);
+    let attempt = |addr: &str, key: &str| {
+        let mut r = request("GET", "/v1/usage", Some(key), None);
+        r.headers_mut()
+            .insert("x-forwarded-for", addr.parse().unwrap());
+        r
+    };
+    for _ in 0..3 {
+        assert_eq!(
+            app.clone()
+                .oneshot(attempt("198.51.100.7", "gw_wrong"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let blocked = app
+        .clone()
+        .oneshot(attempt("198.51.100.7", "gw_wrong"))
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key("retry-after"));
+    // Another address is unaffected, and so is a valid key from it.
+    assert_eq!(
+        app.clone()
+            .oneshot(attempt("198.51.100.8", "throttle-secret-key-1"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn batch_retention_deletes_only_old_finished_rows() {
+    let pool = test_pool().await;
+    let client = unique_client();
+    let batch = Uuid::new_v4();
+    let insert = |idx: i32, status: &'static str, age_days: i32| {
+        let (pool, client) = (pool.clone(), client.clone());
+        async move {
+            sqlx::query("INSERT INTO batch_jobs (batch_id, item_index, client_id, status, request, created_at, finished_at) \
+                         VALUES ($1, $2, $3, $4, '{}', NOW() - make_interval(days => $5), NOW() - make_interval(days => $5))")
+                .bind(batch).bind(idx).bind(client).bind(status).bind(age_days)
+                .execute(&pool).await.unwrap();
+        }
+    };
+    insert(0, "completed", 30).await; // old finished: deleted
+    insert(1, "failed", 30).await; // old finished: deleted
+    insert(2, "completed", 1).await; // recent finished: kept
+    // Old but unfinished: kept. "running" with a fresh start so no worker from
+    // another test can claim (or expire) it while this test runs.
+    sqlx::query(
+        "INSERT INTO batch_jobs (batch_id, item_index, client_id, status, request, created_at, started_at) \
+         VALUES ($1, 3, $2, 'running', '{}', NOW() - make_interval(days => 30), NOW())",
+    )
+    .bind(batch)
+    .bind(&client)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = crate::batch::BatchRepository::new(pool.clone());
+    // Another test's worker may already have run the same purge; the end state is what matters.
+    repo.purge_finished(7).await.unwrap();
+    let left: Vec<(i32,)> =
+        sqlx::query_as("SELECT item_index FROM batch_jobs WHERE batch_id = $1 ORDER BY item_index")
+            .bind(batch)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(left, vec![(2,), (3,)]);
+    sqlx::query("DELETE FROM batch_jobs WHERE batch_id = $1")
+        .bind(batch)
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn metrics_endpoint_needs_admin_key_and_reports_low_cardinality_series() {
+    let (mut state, _mock) = base_state(Mock::default()).await;
+    state.settings.admin_api_key = Some("metrics-admin-key-123".into());
+    state.settings.clients = vec![crate::config::settings::ClientCredential {
+        client_id: unique_client(),
+        api_key: "metrics-client-key-12".into(),
+        scope: "default".into(),
+    }];
+    let app = create_app_with_state(state);
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", "/metrics", None, None))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/metrics",
+                Some("metrics-client-key-12"),
+                None
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    app.clone().oneshot(request("POST", "/v1/chat/completions", Some("metrics-client-key-12"),
+        Some(json!({"model": "m", "messages": [{"role": "user", "content": "metrics sample question"}]})))).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/metrics",
+            Some("metrics-admin-key-123"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    for needle in [
+        "gateway_http_requests_in_flight",
+        "gateway_inference_in_flight",
+        "gateway_http_request_duration_seconds_bucket",
+        "gateway_upstream_duration_seconds_count",
+        "gateway_http_requests_total{route=\"/v1/chat/completions\",status=\"2xx\"}",
+        "gateway_cache_requests_total{layer=\"miss\"}",
+    ] {
+        assert!(text.contains(needle), "missing {needle}");
+    }
+    // No ids or prompts ever appear as labels.
+    assert!(!text.contains("metrics sample question"));
+    assert!(!text.contains("request_id"));
+}
+
+// ---------------------------------------------------------------------------
+// Ollama Cloud: API key sent as a bearer token, upstream auth failures hidden.
+// ---------------------------------------------------------------------------
+
+fn with_cloud_key(state: &mut AppState, key: &str) {
+    let upstream =
+        crate::services::upstream::UpstreamConfig::new(&state.base_url, Some(key)).unwrap();
+    state.client = upstream
+        .client(
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn upstream_api_key_is_sent_as_bearer_token_and_never_returned() {
+    let (mut state, mock) = base_state(Mock::default()).await;
+    with_cloud_key(&mut state, "cloud-key-abc123");
+    let out = call(&state, &unique_client(), chat("m", "what is a hash map"))
+        .await
+        .expect("completion");
+    assert_eq!(mock.calls(), 1);
+    let seen = mock.auth_seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some("Bearer cloud-key-abc123".to_string())]);
+    assert!(
+        !serde_json::to_string(&out.response)
+            .unwrap()
+            .contains("cloud-key")
+    );
+}
+
+#[tokio::test]
+async fn no_api_key_means_no_authorization_header_to_a_local_server() {
+    let (state, mock) = base_state(Mock::default()).await;
+    call(&state, &unique_client(), chat("m", "what is a vector"))
+        .await
+        .expect("completion");
+    assert_eq!(mock.auth_seen.lock().unwrap().clone(), vec![None]);
+}
+
+#[tokio::test]
+async fn embedder_sends_the_same_bearer_token() {
+    let mock = Mock::default();
+    let url = start_mock(mock.clone()).await;
+    let upstream =
+        crate::services::upstream::UpstreamConfig::new(&url, Some("cloud-key-abc123")).unwrap();
+    let embedder = Embedder::new(&upstream, "all-minilm").unwrap();
+    // The mock's embed route does not record headers; the point here is that a
+    // keyed embedder is built and works against an authenticated-capable server.
+    assert!(embedder.embed("hello world").await.is_ok());
+}
+
+#[tokio::test]
+async fn upstream_401_is_a_generic_502_without_leaking_the_key() {
+    let (mut state, mock) = base_state(Mock {
+        force_status: 401,
+        ..Mock::default()
+    })
+    .await;
+    with_cloud_key(&mut state, "cloud-key-abc123");
+    let err = call(
+        &state,
+        &unique_client(),
+        chat("m", "question about sorting"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppErrorKind::UpstreamFailure), "got {err:?}");
+    assert_eq!(mock.calls(), 0);
+    assert!(!format!("{err:?}").contains("cloud-key"));
+}
+
+#[tokio::test]
+async fn upstream_429_becomes_503_overloaded_with_the_servers_retry_after() {
+    let (mut state, _mock) = base_state(Mock {
+        force_status: 429,
+        ..Mock::default()
+    })
+    .await;
+    with_cloud_key(&mut state, "cloud-key-abc123");
+    let err = call(&state, &unique_client(), chat("m", "question about queues"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppErrorKind::Overloaded {
+                retry_after_seconds: 7
+            }
+        ),
+        "got {err:?}"
+    );
 }

@@ -1,8 +1,8 @@
 use axum::{
+    Json,
     extract::rejection::JsonRejection,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::Serialize;
 
@@ -24,12 +24,22 @@ pub enum AppErrorKind {
     RetryableConnectionFailure,
     Unauthorized,
     /// The client used up its daily token budget.
-    BudgetExceeded { retry_after_seconds: u64 },
+    BudgetExceeded {
+        retry_after_seconds: u64,
+    },
     /// An identical request is still being computed by another caller.
     CacheProcessingTimeout,
     NotFound,
     /// The key store could not be reached. Authentication fails closed.
     AuthUnavailable,
+    /// Too many inferences are already running; the caller should back off.
+    Overloaded {
+        retry_after_seconds: u64,
+    },
+    /// Too many failed authentication attempts from this address.
+    AuthThrottled {
+        retry_after_seconds: u64,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -60,6 +70,8 @@ impl AppErrorKind {
             Self::CacheProcessingTimeout => "cache_processing_timeout",
             Self::NotFound => "not_found",
             Self::AuthUnavailable => "auth_unavailable",
+            Self::Overloaded { .. } => "overloaded",
+            Self::AuthThrottled { .. } => "too_many_auth_failures",
         }
     }
 }
@@ -67,11 +79,9 @@ impl AppErrorKind {
 impl AppError {
     pub fn details(&self) -> (StatusCode, &'static str, &'static str) {
         match &self.kind {
-            AppErrorKind::InvalidRequest(message) => (
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                *message,
-            ),
+            AppErrorKind::InvalidRequest(message) => {
+                (StatusCode::BAD_REQUEST, "invalid_request", *message)
+            }
             AppErrorKind::InvalidJson => (
                 StatusCode::BAD_REQUEST,
                 "invalid_json",
@@ -122,6 +132,16 @@ impl AppError {
                 "cache_processing_timeout",
                 "The same request is still being processed. Please retry shortly.",
             ),
+            AppErrorKind::Overloaded { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded",
+                "The gateway is busy. Please retry shortly.",
+            ),
+            AppErrorKind::AuthThrottled { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_auth_failures",
+                "Too many failed authentication attempts. Please wait before retrying.",
+            ),
             AppErrorKind::AuthUnavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_unavailable",
@@ -140,8 +160,16 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, code, message) = self.details();
         let retry_after = match &self.kind {
-            AppErrorKind::BudgetExceeded { retry_after_seconds } => Some(*retry_after_seconds),
+            AppErrorKind::BudgetExceeded {
+                retry_after_seconds,
+            } => Some(*retry_after_seconds),
             AppErrorKind::CacheProcessingTimeout => Some(1),
+            AppErrorKind::Overloaded {
+                retry_after_seconds,
+            }
+            | AppErrorKind::AuthThrottled {
+                retry_after_seconds,
+            } => Some(*retry_after_seconds),
             _ => None,
         };
 

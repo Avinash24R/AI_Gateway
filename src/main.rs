@@ -6,6 +6,7 @@ mod config;
 mod cost;
 mod db;
 mod errors;
+mod metrics;
 mod models;
 mod rate_limit;
 mod router;
@@ -13,8 +14,8 @@ mod services;
 mod usage;
 
 use crate::{
-    config::{get_optional_env, load_env, AppSettings},
-    services::ollama::{create_app_with_state, AppState},
+    config::{AppSettings, get_optional_env, load_env},
+    services::ollama::{AppState, create_app_with_state},
 };
 
 #[cfg(test)]
@@ -50,6 +51,17 @@ async fn shutdown_signal() {
     println!("shutdown signal received, draining connections");
 }
 
+/// Reads a pool setting; an invalid value stops startup with a clear message.
+fn db_setting(name: &str, default: u32) -> u32 {
+    match crate::config::settings::env_parse::<u32>(name, default) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("invalid configuration: {message}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     load_env();
@@ -63,8 +75,20 @@ async fn main() {
     );
 
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(8)
-        .acquire_timeout(std::time::Duration::from_secs(5))
+        .max_connections(db_setting("DB_MAX_CONNECTIONS", 8))
+        .min_connections(db_setting("DB_MIN_CONNECTIONS", 0))
+        .acquire_timeout(std::time::Duration::from_secs(u64::from(db_setting(
+            "DB_ACQUIRE_TIMEOUT_SECONDS",
+            5,
+        ))))
+        .idle_timeout(std::time::Duration::from_secs(u64::from(db_setting(
+            "DB_IDLE_TIMEOUT_SECONDS",
+            600,
+        ))))
+        .max_lifetime(std::time::Duration::from_secs(u64::from(db_setting(
+            "DB_MAX_LIFETIME_SECONDS",
+            1800,
+        ))))
         .connect(&database_url)
         .await
         .expect("failed to connect to postgres");
@@ -94,6 +118,16 @@ async fn main() {
             .map(|budget| budget.daily_limit().to_string())
             .unwrap_or_else(|| "off".to_string()),
         state.batch_workers,
+    );
+
+    println!(
+        "model server: {} | api_key={}",
+        state.base_url,
+        if state.upstream_uses_key {
+            "set"
+        } else {
+            "none"
+        }
     );
 
     batch::spawn_workers(state.clone());

@@ -37,7 +37,15 @@ const REASONING_KEYWORDS: &[&str] = &[
     "strategy",
 ];
 
-const CODE_MARKERS: &[&str] = &["```", "fn ", "def ", "class ", "select ", "#include", "function "];
+const CODE_MARKERS: &[&str] = &[
+    "```",
+    "fn ",
+    "def ",
+    "class ",
+    "select ",
+    "#include",
+    "function ",
+];
 
 #[derive(Debug, Clone)]
 pub struct ModelRouter {

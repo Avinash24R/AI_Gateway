@@ -30,8 +30,10 @@ services:
       - "127.0.0.1:3421:3421"
     environment:
       DATABASE_URL: postgres://rust_ai:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/rust_ai
-      REDIS_URL: redis://redis:6379/0
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (openssl rand -hex 24)}@redis:6379/0
+      # Ollama Cloud by default; the gateway refuses https://ollama.com without a key.
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-https://ollama.com}
+      OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?set GATEWAY_API_KEYS}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-}
       RATE_LIMIT_ENABLED: "true"
@@ -39,14 +41,21 @@ services:
       RATE_LIMIT_REFILL_PER_SECOND: ${RATE_LIMIT_REFILL_PER_SECOND:-0.5}
       CACHE_ENABLED: "true"
       CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-600}
-      ROUTER_SMALL_MODEL: ${ROUTER_SMALL_MODEL:-qwen2.5:0.5b}
-      ROUTER_LARGE_MODEL: ${ROUTER_LARGE_MODEL:-qwen2.5:1.5b}
+      ROUTER_SMALL_MODEL: ${ROUTER_SMALL_MODEL:-gpt-oss:20b}
+      ROUTER_LARGE_MODEL: ${ROUTER_LARGE_MODEL:-gpt-oss:120b}
+      BASELINE_MODEL: ${BASELINE_MODEL:-gpt-oss:120b}
+      MODEL_PRICING: ${MODEL_PRICING:-gpt-oss:20b=0.07/0.30,gpt-oss:120b=0.15/0.60}
       DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-200000}
       SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-minilm}
       BATCH_WORKERS: ${BATCH_WORKERS:-1}
       # Production must pick its cache policy on purpose; tirac is the default here.
       APP_ENV: production
+      MAX_INFLIGHT_INFERENCES: ${MAX_INFLIGHT_INFERENCES:-1}
+      INFERENCE_QUEUE_TIMEOUT_MS: ${INFERENCE_QUEUE_TIMEOUT_MS:-10000}
+      AUTH_FAIL_LIMIT_PER_MINUTE: ${AUTH_FAIL_LIMIT_PER_MINUTE:-20}
+      BATCH_RETENTION_DAYS: ${BATCH_RETENTION_DAYS:-7}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-8}
       CACHE_POLICY: ${CACHE_POLICY:-tirac}
       CACHE_KEY_HMAC_SECRET: ${CACHE_KEY_HMAC_SECRET:?set CACHE_KEY_HMAC_SECRET in .env (openssl rand -hex 32)}
       EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
@@ -81,9 +90,11 @@ services:
     restart: unless-stopped
     # Everything stored here (cache, rate limits, budgets) is rebuildable, so
     # cap memory and evict only keys that have an expiry.
-    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-lru", "--appendonly", "no", "--save", ""]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (openssl rand -hex 24)}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 64mb --maxmemory-policy volatile-lru --appendonly no --save ''"]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 10

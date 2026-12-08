@@ -1,17 +1,17 @@
 //! Admin endpoints for database-backed API keys (behind `GATEWAY_ADMIN_KEY`).
 
 use axum::{
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Extension, Json,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     auth::keystore,
-    config::settings::{is_valid_identifier, DEFAULT_SCOPE},
+    config::settings::{DEFAULT_SCOPE, is_valid_identifier},
     errors::app_error::{AppError, AppErrorKind},
     services::ollama::AppState,
 };
@@ -38,13 +38,22 @@ pub async fn create_key(
     let scope = body.scope.unwrap_or_else(|| DEFAULT_SCOPE.to_string());
     if !is_valid_identifier(&body.tenant) || !is_valid_identifier(&scope) {
         return fail(
-            AppErrorKind::InvalidRequest("tenant and scope must be 1-64 characters of letters, digits, '-', '_' or '.'"),
+            AppErrorKind::InvalidRequest(
+                "tenant and scope must be 1-64 characters of letters, digits, '-', '_' or '.'",
+            ),
             request_id,
         );
     }
-    if state.settings.clients.iter().any(|c| c.client_id == body.tenant) {
+    if state
+        .settings
+        .clients
+        .iter()
+        .any(|c| c.client_id == body.tenant)
+    {
         return fail(
-            AppErrorKind::InvalidRequest("tenant name is already used by a client configured in GATEWAY_API_KEYS"),
+            AppErrorKind::InvalidRequest(
+                "tenant name is already used by a client configured in GATEWAY_API_KEYS",
+            ),
             request_id,
         );
     }

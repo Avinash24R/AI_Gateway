@@ -1,3 +1,4 @@
+pub mod conn;
 pub mod key;
 pub mod policy;
 pub mod redis;

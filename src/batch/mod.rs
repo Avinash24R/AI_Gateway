@@ -10,24 +10,21 @@
 use std::time::Duration;
 
 use axum::{
-    extract::{rejection::JsonRejection, Extension, Path, State},
+    Json,
+    extract::{Extension, Path, State, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
     auth::middleware::AuthenticatedClient,
-    errors::app_error::{map_json_rejection, AppError, AppErrorKind},
+    errors::app_error::{AppError, AppErrorKind, map_json_rejection},
     models::chat::ChatCompletionRequest,
-    services::{
-        completion::Origin,
-        ollama::AppState,
-    },
+    services::{completion::Origin, ollama::AppState},
 };
 
 pub const MAX_BATCH_ITEMS: usize = 50;
@@ -86,7 +83,8 @@ impl BatchRepository {
         client_id: &str,
         requests: &[ChatCompletionRequest],
     ) -> Result<Uuid, sqlx::Error> {
-        self.enqueue_scoped(client_id, crate::config::settings::DEFAULT_SCOPE, requests).await
+        self.enqueue_scoped(client_id, crate::config::settings::DEFAULT_SCOPE, requests)
+            .await
     }
 
     /// Stores the verified key's scope with every item so batch answers are
@@ -101,7 +99,8 @@ impl BatchRepository {
         let mut tx = self.pool.begin().await?;
 
         for (index, request) in requests.iter().enumerate() {
-            let payload = serde_json::to_value(request).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
+            let payload =
+                serde_json::to_value(request).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
             sqlx::query(
                 "INSERT INTO batch_jobs (batch_id, item_index, client_id, request, scope) VALUES ($1, $2, $3, $4, $5)",
             )
@@ -190,6 +189,19 @@ impl BatchRepository {
     }
 
     /// Marks jobs whose worker died on their last attempt as failed.
+    /// Deletes finished batch rows (prompts and answers) older than `days`.
+    /// Queued and running rows are never touched.
+    pub async fn purge_finished(&self, days: u32) -> Result<u64, sqlx::Error> {
+        let result = sqlx::query(
+            "DELETE FROM batch_jobs WHERE status IN ('completed', 'failed') \
+             AND COALESCE(finished_at, created_at) < NOW() - make_interval(days => $1)",
+        )
+        .bind(days as i32)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     pub async fn expire_exhausted(&self) -> Result<u64, sqlx::Error> {
         let result = sqlx::query(
             r#"
@@ -208,7 +220,11 @@ impl BatchRepository {
     }
 
     /// Items of a batch, only if it belongs to `client_id`.
-    pub async fn items(&self, batch_id: Uuid, client_id: &str) -> Result<Vec<BatchItem>, sqlx::Error> {
+    pub async fn items(
+        &self,
+        batch_id: Uuid,
+        client_id: &str,
+    ) -> Result<Vec<BatchItem>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT item_index, status, response, error FROM batch_jobs WHERE batch_id = $1 AND client_id = $2 ORDER BY item_index",
         )
@@ -365,8 +381,24 @@ pub fn spawn_workers(state: AppState) {
 async fn worker_loop(state: AppState, worker: usize) {
     let repo = BatchRepository::new(state.db.clone());
     eprintln!("batch worker {worker} started");
+    let mut last_purge = std::time::Instant::now() - Duration::from_secs(3600);
 
     loop {
+        // One worker enforces retention so customer content does not pile up.
+        if worker == 0 && last_purge.elapsed() >= Duration::from_secs(600) {
+            last_purge = std::time::Instant::now();
+            match repo.purge_finished(state.batch_retention_days).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    crate::metrics::global()
+                        .batch_rows_purged
+                        .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("batch retention: deleted {n} finished rows");
+                }
+                Err(err) => eprintln!("batch retention failed: {err}"),
+            }
+        }
+
         match repo.claim_next().await {
             Ok(Some(job)) => process_job(&state, &repo, job).await,
             Ok(None) => {
@@ -397,7 +429,9 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
     let request = match serde_json::from_value::<ChatCompletionRequest>(job.request.clone()) {
         Ok(request) => request,
         Err(err) => {
-            let _ = repo.fail(job.id, &format!("stored request is invalid: {err}")).await;
+            let _ = repo
+                .fail(job.id, &format!("stored request is invalid: {err}"))
+                .await;
             return;
         }
     };
@@ -419,7 +453,10 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
     let saved = match outcome {
         Ok(outcome) => match serde_json::to_value(&outcome.response) {
             Ok(response) => repo.complete(job.id, &response).await,
-            Err(err) => repo.fail(job.id, &format!("response could not be stored: {err}")).await,
+            Err(err) => {
+                repo.fail(job.id, &format!("response could not be stored: {err}"))
+                    .await
+            }
         },
         Err(kind) if is_retryable(&kind) && job.attempts < MAX_ATTEMPTS => {
             let result = repo.requeue(job.id, kind.public_code()).await;
@@ -456,22 +493,28 @@ mod tests {
     #[test]
     fn submission_limits_are_enforced() {
         assert!(validate_submission(&BatchSubmitRequest { requests: vec![] }).is_err());
-        assert!(validate_submission(&BatchSubmitRequest {
-            requests: vec![request(false); MAX_BATCH_ITEMS + 1]
-        })
-        .is_err());
-        assert!(validate_submission(&BatchSubmitRequest {
-            requests: vec![request(false); MAX_BATCH_ITEMS]
-        })
-        .is_ok());
+        assert!(
+            validate_submission(&BatchSubmitRequest {
+                requests: vec![request(false); MAX_BATCH_ITEMS + 1]
+            })
+            .is_err()
+        );
+        assert!(
+            validate_submission(&BatchSubmitRequest {
+                requests: vec![request(false); MAX_BATCH_ITEMS]
+            })
+            .is_ok()
+        );
     }
 
     #[test]
     fn streaming_items_are_rejected() {
-        assert!(validate_submission(&BatchSubmitRequest {
-            requests: vec![request(true)]
-        })
-        .is_err());
+        assert!(
+            validate_submission(&BatchSubmitRequest {
+                requests: vec![request(true)]
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -484,13 +527,19 @@ mod tests {
         };
         let id = Uuid::new_v4();
 
-        assert_eq!(summarize(id, &[item("completed"), item("running")])["status"], "processing");
+        assert_eq!(
+            summarize(id, &[item("completed"), item("running")])["status"],
+            "processing"
+        );
         assert_eq!(
             summarize(id, &[item("completed"), item("failed")])["status"],
             "completed_with_errors"
         );
         assert_eq!(summarize(id, &[item("completed")])["status"], "completed");
-        assert_eq!(summarize(id, &[item("completed"), item("failed")])["counts"]["failed"], 1);
+        assert_eq!(
+            summarize(id, &[item("completed"), item("failed")])["counts"]["failed"],
+            1
+        );
     }
 
     #[test]
@@ -549,7 +598,12 @@ mod tests {
         assert_eq!(summarize(batch_id, &items)["status"], "completed");
 
         // Another client must not see this batch.
-        assert!(repo.items(batch_id, "someone-else").await.unwrap().is_empty());
+        assert!(
+            repo.items(batch_id, "someone-else")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

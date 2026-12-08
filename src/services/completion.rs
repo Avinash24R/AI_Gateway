@@ -26,7 +26,7 @@ use crate::{
     },
     router::RouteDecision,
     services::ollama::{
-        call_ollama_with_retry, fresh_cache_hit, should_cache_response, AppState, RetryOutcome,
+        AppState, RetryOutcome, call_ollama_with_retry, fresh_cache_hit, should_cache_response,
     },
 };
 
@@ -109,7 +109,17 @@ impl Recorder<'_> {
     }
 
     async fn save(&self, row: NewChatRequest) {
-        if let Err(err) = ChatRepository::new(self.state.db.clone()).save_request(row).await {
+        let db_started = Instant::now();
+        let saved = ChatRepository::new(self.state.db.clone())
+            .save_request(row)
+            .await;
+        crate::metrics::global()
+            .db_write_duration
+            .observe(db_started.elapsed());
+        if let Err(err) = saved {
+            crate::metrics::global()
+                .db_write_errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
                 "failed to persist chat request metadata for request_id={}: {err}",
                 self.request_id
@@ -143,11 +153,13 @@ impl Recorder<'_> {
         row.prompt_tokens = Some(usage.prompt_tokens as i32);
         row.completion_tokens = Some(usage.completion_tokens as i32);
         row.total_tokens = Some(usage.total_tokens as i32);
-        row.cache_layer = Some(match layer {
-            ServedBy::SemanticCache => "semantic",
-            _ => "exact",
-        }
-        .to_string());
+        row.cache_layer = Some(
+            match layer {
+                ServedBy::SemanticCache => "semantic",
+                _ => "exact",
+            }
+            .to_string(),
+        );
         row.baseline_cost_usd = baseline;
         self.save(row).await;
 
@@ -225,7 +237,15 @@ pub async fn run_completion(
     req: ChatCompletionRequest,
     origin: Origin,
 ) -> Result<CompletionOutcome, AppErrorKind> {
-    run_completion_with(state, client_id, request_id, req, origin, &CacheContext::default()).await
+    run_completion_with(
+        state,
+        client_id,
+        request_id,
+        req,
+        origin,
+        &CacheContext::default(),
+    )
+    .await
 }
 
 /// What the cache policy decided for one request.
@@ -277,7 +297,9 @@ async fn plan_cache(
                 return Ok(blocked());
             }
             // Fail closed: without the tenant namespace nothing is cached.
-            let Some(cache) = &state.cache else { return Ok(blocked()) };
+            let Some(cache) = &state.cache else {
+                return Ok(blocked());
+            };
             let namespace = match cache.counter(&policy.namespace_key(client_id)).await {
                 Ok(namespace) => namespace,
                 Err(err) => {
@@ -301,14 +323,119 @@ async fn plan_cache(
                 semantic_ctx,
                 cacheable: true,
                 eligibility: Some(decision.eligibility.as_str()),
-                semantic_threshold: if product { policy.product_threshold } else { 0.0 },
+                semantic_threshold: if product {
+                    policy.product_threshold
+                } else {
+                    0.0
+                },
                 ttl_override: product.then_some(policy.product_ttl_seconds),
             })
         }
     }
 }
 
+/// Releases the single-flight lock when dropped, including when the request
+/// is cancelled (client disconnect) while the model is still working. Without
+/// this the lock would stay held for its whole TTL and identical requests
+/// would wait for nothing.
+struct LockGuard {
+    cache: Option<crate::cache::RedisCache>,
+    key: String,
+    token: Option<String>,
+}
+
+impl LockGuard {
+    fn new(cache: Option<crate::cache::RedisCache>, key: String) -> Self {
+        Self {
+            cache,
+            key,
+            token: None,
+        }
+    }
+
+    /// Normal path: release now so waiting requests proceed immediately.
+    async fn release(&mut self) {
+        if let (Some(cache), Some(token)) = (&self.cache, self.token.take()) {
+            if let Err(err) = cache.release_pending(&self.key, &token).await {
+                eprintln!(
+                    "cache pending lock release failed for key={}: {err}",
+                    self.key
+                );
+            }
+        }
+    }
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        // Reached with a token still set only when the request was cancelled
+        // or returned early. Release in the background (one short task).
+        if let (Some(token), Some(cache), Ok(handle)) = (
+            self.token.take(),
+            self.cache.take(),
+            tokio::runtime::Handle::try_current(),
+        ) {
+            let key = std::mem::take(&mut self.key);
+            handle.spawn(async move {
+                if let Err(err) = cache.release_pending(&key, &token).await {
+                    eprintln!("cache pending lock release (cancelled) failed for key={key}: {err}");
+                }
+            });
+        }
+    }
+}
+
+/// Longest an async batch item waits for a free inference slot.
+const BATCH_QUEUE_WAIT: Duration = Duration::from_secs(120);
+
+/// Takes an inference slot or fails fast with `Overloaded` (backpressure).
+async fn acquire_inference_slot(
+    state: &AppState,
+    origin: Origin,
+) -> Result<(tokio::sync::OwnedSemaphorePermit, crate::metrics::InFlight), AppErrorKind> {
+    let wait = match origin {
+        Origin::Interactive => state.queue_wait,
+        Origin::Batch => BATCH_QUEUE_WAIT,
+    };
+    match tokio::time::timeout(wait, state.inflight.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok((
+            permit,
+            crate::metrics::InFlight::new(&crate::metrics::global().inference_in_flight),
+        )),
+        _ => {
+            crate::metrics::global()
+                .overload_rejections
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(AppErrorKind::Overloaded {
+                retry_after_seconds: 1,
+            })
+        }
+    }
+}
+
 pub async fn run_completion_with(
+    state: &AppState,
+    client_id: &str,
+    request_id: Uuid,
+    req: ChatCompletionRequest,
+    origin: Origin,
+    cache_ctx: &CacheContext,
+) -> Result<CompletionOutcome, AppErrorKind> {
+    let started = Instant::now();
+    let result = run_completion_inner(state, client_id, request_id, req, origin, cache_ctx).await;
+    let m = crate::metrics::global();
+    m.completion_duration.observe(started.elapsed());
+    match &result {
+        Ok(outcome) => m.inc(
+            "gateway_cache_requests_total",
+            outcome.served_by.header_value(),
+        ),
+        Err(kind) => m.inc("gateway_completion_errors_total", kind.public_code()),
+    }
+    result
+}
+
+async fn run_completion_inner(
     state: &AppState,
     client_id: &str,
     request_id: Uuid,
@@ -343,7 +470,7 @@ pub async fn run_completion_with(
         eligibility,
     };
 
-    let mut pending_token: Option<String> = None;
+    let mut lock = LockGuard::new(state.cache.clone(), cache_key.clone());
     let mut embedding: Option<Vec<f32>> = None;
     let mut guard = String::new();
 
@@ -352,7 +479,9 @@ pub async fn run_completion_with(
         if let Some(cache) = &state.cache {
             match cache.get_json::<ChatResponse>(&cache_key).await {
                 Ok(Some(cached)) => {
-                    return Ok(rec.cache_hit(cached, ServedBy::ExactCache, &decision, None).await);
+                    return Ok(rec
+                        .cache_hit(cached, ServedBy::ExactCache, &decision, None)
+                        .await);
                 }
                 Ok(None) => {}
                 Err(err) => eprintln!("cache read failed for key={cache_key}: {err}"),
@@ -418,7 +547,7 @@ pub async fn run_completion_with(
     if cacheable {
         if let Some(cache) = &state.cache {
             match cache.acquire_pending(&cache_key).await {
-                Ok(Some(token)) => pending_token = Some(token),
+                Ok(Some(token)) => lock.token = Some(token),
                 Ok(None) => {
                     match cache
                         .wait_for_json::<ChatResponse>(&cache_key, Duration::from_secs(30))
@@ -438,22 +567,21 @@ pub async fn run_completion_with(
         }
     }
 
-    let release_lock = |token: Option<String>| {
-        let cache = state.cache.clone();
-        let cache_key = cache_key.clone();
-        async move {
-            if let (Some(cache), Some(token)) = (cache, token) {
-                if let Err(err) = cache.release_pending(&cache_key, &token).await {
-                    eprintln!("cache pending lock release failed for key={cache_key}: {err}");
-                }
-            }
-        }
-    };
-
     // 6. Upstream call, escalating from the small model when it is unavailable.
     let url = format!("{}/api/chat", state.base_url);
     let completion_id = format!("chat.completion-{}", Uuid::new_v4());
 
+    let slot = match acquire_inference_slot(state, origin).await {
+        Ok(slot) => slot,
+        Err(kind) => {
+            lock.release().await;
+            rec.failure(&decision.model, decision.route, None, kind.public_code())
+                .await;
+            return Err(kind);
+        }
+    };
+
+    let upstream_started = Instant::now();
     let mut result = call_model(state, &url, &req, &decision.model).await;
     if matches!(
         result,
@@ -468,14 +596,20 @@ pub async fn run_completion_with(
             result = call_model(state, &url, &req, &decision.model).await;
         }
     }
+    crate::metrics::global()
+        .upstream_duration
+        .observe(upstream_started.elapsed());
+    drop(slot);
 
     match result {
         Ok(upstream) => {
             let body = build_response(&upstream, &completion_id);
             let usage = body.usage.clone();
-            let cost = state
-                .pricing
-                .cost_usd(&decision.model, usage.prompt_tokens, usage.completion_tokens);
+            let cost = state.pricing.cost_usd(
+                &decision.model,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            );
             let baseline = state
                 .pricing
                 .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
@@ -506,7 +640,7 @@ pub async fn run_completion_with(
                     }
                 }
             }
-            release_lock(pending_token.take()).await;
+            lock.release().await;
 
             if let Some(budget) = &state.budget {
                 if let Err(err) = budget.record(client_id, usage.total_tokens as u64).await {
@@ -535,7 +669,7 @@ pub async fn run_completion_with(
             })
         }
         Err(outcome) => {
-            release_lock(pending_token.take()).await;
+            lock.release().await;
             rec.failure(
                 &decision.model,
                 decision.route,

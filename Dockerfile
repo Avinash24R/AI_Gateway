@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # ---- Stage 1: build -------------------------------------------------------
 FROM rust:1-bookworm AS builder
 WORKDIR /app
@@ -18,7 +16,7 @@ RUN cargo build --release
 # ---- Stage 2: runtime -----------------------------------------------------
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --no-create-home gateway
 

@@ -127,6 +127,7 @@ def main():
         "latency_ms": {
             "p50": round(percentile(latencies, 0.50), 1),
             "p95": round(percentile(latencies, 0.95), 1),
+            "p99": round(percentile(latencies, 0.99), 1),
             "mean": round(statistics.mean(latencies), 1) if latencies else 0,
         },
         "gateway_usage": usage["totals"],
@@ -141,7 +142,10 @@ def main():
     print(f"\nrequests: {len(results)} sent, {errors} errors, {report['wall_seconds']}s "
           f"({report['throughput_rps']} req/s, concurrency {args.concurrency})")
     print(f"served by: {tally}")
-    print(f"latency ms: p50={report['latency_ms']['p50']} p95={report['latency_ms']['p95']} "
+    print("latency ms: "
+          f"p50={report['latency_ms']['p50']} "
+          f"p95={report['latency_ms']['p95']} "
+          f"p99={report['latency_ms']['p99']} "
           f"mean={report['latency_ms']['mean']}")
     print(f"model calls: {totals['upstream_model_calls']} of {totals['requests_served']} requests "
           f"(cache hit rate {totals['cache_hit_rate']:.1%})")

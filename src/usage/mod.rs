@@ -5,13 +5,13 @@
 //! three effects: cache hits (cost 0), cheaper routed models, and budgets.
 
 use axum::{
+    Json,
     extract::{Extension, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::{
@@ -33,7 +33,9 @@ pub struct UsageQuery {
 
 impl UsageQuery {
     fn window(&self) -> u32 {
-        self.hours.unwrap_or(DEFAULT_WINDOW_HOURS).clamp(1, MAX_WINDOW_HOURS)
+        self.hours
+            .unwrap_or(DEFAULT_WINDOW_HOURS)
+            .clamp(1, MAX_WINDOW_HOURS)
     }
 }
 
@@ -261,7 +263,10 @@ mod tests {
 
     #[test]
     fn window_is_clamped() {
-        let q = |hours| UsageQuery { hours, client: None };
+        let q = |hours| UsageQuery {
+            hours,
+            client: None,
+        };
         assert_eq!(q(None).window(), 24);
         assert_eq!(q(Some(0)).window(), 1);
         assert_eq!(q(Some(1_000_000)).window(), MAX_WINDOW_HOURS);

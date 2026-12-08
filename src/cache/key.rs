@@ -70,9 +70,21 @@ mod tests {
 
         let base_key = build_cache_key("client-a", &base).unwrap();
 
-        assert_ne!(base_key, build_cache_key("client-a", &different_prompt).unwrap());
-        assert_ne!(base_key, build_cache_key("client-a", &different_model).unwrap());
-        assert_ne!(base_key, build_cache_key("client-a", &different_temperature).unwrap());
-        assert_ne!(base_key, build_cache_key("client-a", &different_token_limit).unwrap());
+        assert_ne!(
+            base_key,
+            build_cache_key("client-a", &different_prompt).unwrap()
+        );
+        assert_ne!(
+            base_key,
+            build_cache_key("client-a", &different_model).unwrap()
+        );
+        assert_ne!(
+            base_key,
+            build_cache_key("client-a", &different_temperature).unwrap()
+        );
+        assert_ne!(
+            base_key,
+            build_cache_key("client-a", &different_token_limit).unwrap()
+        );
     }
 }

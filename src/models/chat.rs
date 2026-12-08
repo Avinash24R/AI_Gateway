@@ -194,7 +194,10 @@ mod tests {
 
         let json = serde_json::to_value(&rep).unwrap();
         assert_eq!(json["object"], "chat.completion");
-        assert_eq!(json["choices"][0]["message"]["content"], "Hello, how are you");
+        assert_eq!(
+            json["choices"][0]["message"]["content"],
+            "Hello, how are you"
+        );
         assert_eq!(json["usage"]["total_tokens"], 15);
     }
 

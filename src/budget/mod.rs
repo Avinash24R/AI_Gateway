@@ -7,22 +7,37 @@
 
 use chrono::{Duration, TimeZone, Utc};
 
+use crate::cache::conn::RedisConn;
+
 #[derive(Clone)]
 pub struct TokenBudget {
-    client: redis::Client,
+    client: RedisConn,
     daily_limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetStatus {
-    Available { used: u64, limit: u64 },
-    Exhausted { used: u64, limit: u64, retry_after_seconds: u64 },
+    Available {
+        used: u64,
+        limit: u64,
+    },
+    Exhausted {
+        used: u64,
+        limit: u64,
+        retry_after_seconds: u64,
+    },
 }
 
 impl TokenBudget {
     pub fn new(client: redis::Client, daily_limit: u64) -> Self {
-        assert!(daily_limit > 0, "daily token budget must be greater than zero");
-        Self { client, daily_limit }
+        assert!(
+            daily_limit > 0,
+            "daily token budget must be greater than zero"
+        );
+        Self {
+            client: RedisConn::new(client),
+            daily_limit,
+        }
     }
 
     pub fn daily_limit(&self) -> u64 {
@@ -39,13 +54,16 @@ impl TokenBudget {
 
     fn seconds_until_utc_midnight() -> u64 {
         let now = Utc::now();
-        let tomorrow = (now + Duration::days(1)).date_naive().and_hms_opt(0, 0, 0).unwrap();
+        let tomorrow = (now + Duration::days(1))
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
         let midnight = Utc.from_utc_datetime(&tomorrow);
         (midnight - now).num_seconds().max(1) as u64
     }
 
     pub async fn check(&self, client_id: &str) -> redis::RedisResult<BudgetStatus> {
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         let used: Option<u64> = redis::cmd("GET")
             .arg(Self::key(client_id, &Self::today()))
             .query_async(&mut conn)
@@ -71,7 +89,7 @@ impl TokenBudget {
             return Ok(0);
         }
 
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         let key = Self::key(client_id, &Self::today());
         let (total,): (u64,) = redis::pipe()
             .atomic()
@@ -94,7 +112,10 @@ mod tests {
     use super::*;
 
     fn budget(limit: u64) -> TokenBudget {
-        TokenBudget::new(redis::Client::open("redis://127.0.0.1:6379/0").unwrap(), limit)
+        TokenBudget::new(
+            redis::Client::open("redis://127.0.0.1:6379/0").unwrap(),
+            limit,
+        )
     }
 
     async fn reset(client_id: &str) {

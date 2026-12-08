@@ -167,7 +167,10 @@ mod tests {
             ..Default::default()
         };
 
-        repository.save_request(request.clone()).await.expect("failed to save request");
+        repository
+            .save_request(request.clone())
+            .await
+            .expect("failed to save request");
 
         let row = sqlx::query_as::<_, ChatRequestRow>(
             r#"

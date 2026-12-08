@@ -1,3 +1,5 @@
+# DEVELOPMENT ONLY. Every published port is bound to 127.0.0.1 so nothing is reachable
+# from the network. For a server, use deploy/docker-compose.prod.yml instead.
 services:
   postgres:
     image: postgres:16-alpine
@@ -8,7 +10,7 @@ services:
       POSTGRES_USER: rust_ai
       POSTGRES_PASSWORD: rust_ai_password
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -26,7 +28,7 @@ services:
       POSTGRES_USER: rust_ai
       POSTGRES_PASSWORD: rust_ai_password
     ports:
-      - "5434:5432"
+      - "127.0.0.1:5434:5432"
     volumes:
       - postgres_test_data:/var/lib/postgresql/data
     healthcheck:
@@ -39,13 +41,15 @@ services:
     image: redis:7-alpine
     container_name: rust_ai_redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-dev-redis-password}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -59,11 +63,11 @@ services:
     restart: unless-stopped
 
     ports:
-      - "3421:3421"
+      - "127.0.0.1:3421:3421"
 
     environment:
       DATABASE_URL: postgres://rust_ai:rust_ai_password@postgres:5432/rust_ai
-      REDIS_URL: redis://redis:6379/0
+      REDIS_URL: redis://:${REDIS_PASSWORD:-dev-redis-password}@redis:6379/0
       OLLAMA_BASE_URL: http://ollama:11434
       GATEWAY_API_KEY: ${GATEWAY_API_KEY:-dev-only-key-change-me}
       ALLOW_INSECURE_DEV_KEY: ${ALLOW_INSECURE_DEV_KEY:-true}

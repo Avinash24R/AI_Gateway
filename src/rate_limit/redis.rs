@@ -1,3 +1,4 @@
+use crate::cache::conn::RedisConn;
 use redis::Script;
 
 use crate::rate_limit::token_bucket::RateLimitDecision;
@@ -11,13 +12,21 @@ pub struct RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    pub fn new(enabled: bool, capacity: u64, refill_per_second: f64, cost_per_request: u64) -> Self {
+    pub fn new(
+        enabled: bool,
+        capacity: u64,
+        refill_per_second: f64,
+        cost_per_request: u64,
+    ) -> Self {
         assert!(capacity > 0, "capacity must be greater than zero");
         assert!(
             refill_per_second.is_finite() && refill_per_second > 0.0,
             "refill_per_second must be finite and greater than zero"
         );
-        assert!(cost_per_request > 0, "cost_per_request must be greater than zero");
+        assert!(
+            cost_per_request > 0,
+            "cost_per_request must be greater than zero"
+        );
         assert!(
             cost_per_request <= capacity,
             "cost_per_request cannot exceed capacity"
@@ -39,13 +48,16 @@ impl RateLimitConfig {
 
 #[derive(Debug, Clone)]
 pub struct RateLimiter {
-    redis: redis::Client,
+    redis: RedisConn,
     config: RateLimitConfig,
 }
 
 impl RateLimiter {
     pub fn new(redis: redis::Client, config: RateLimitConfig) -> Self {
-        Self { redis, config }
+        Self {
+            redis: RedisConn::new(redis),
+            config,
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -63,7 +75,7 @@ impl RateLimiter {
             });
         }
 
-        let mut conn = self.redis.get_multiplexed_async_connection().await?;
+        let mut conn = self.redis.get().await?;
         let key = format!("rate_limit:{client_id}");
         let ttl = self.config.ttl_seconds();
 
@@ -178,8 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn redis_client_isolation_works() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0")
-            .expect("invalid Redis URL");
+        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()
@@ -193,10 +204,8 @@ mod tests {
             .await
             .unwrap();
 
-        let limiter_a = RateLimiter::new(
-            client.clone(),
-            RateLimitConfig::new(true, 1, 0.000001, 1),
-        );
+        let limiter_a =
+            RateLimiter::new(client.clone(), RateLimitConfig::new(true, 1, 0.000001, 1));
         let limiter_b = RateLimiter::new(client, RateLimitConfig::new(true, 1, 0.000001, 1));
 
         let first_a = limiter_a.check_and_consume("client-a").await.unwrap();
@@ -210,8 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn redis_concurrent_requests_do_not_exceed_capacity() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0")
-            .expect("invalid Redis URL");
+        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()

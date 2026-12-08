@@ -29,18 +29,18 @@ impl Embedder {
         &self.model
     }
 
-    pub fn new(base_url: impl Into<String>, model: impl Into<String>) -> Self {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(8))
-            .build()
-            .expect("failed to build embedding client");
+    /// `upstream` supplies the base URL and, for Ollama Cloud, the bearer key.
+    pub fn new(
+        upstream: &crate::services::upstream::UpstreamConfig,
+        model: impl Into<String>,
+    ) -> Result<Self, String> {
+        let client = upstream.client(Duration::from_secs(3), Duration::from_secs(8))?;
 
-        Self {
+        Ok(Self {
             client,
-            base_url: base_url.into(),
+            base_url: upstream.base_url.clone(),
             model: model.into(),
-        }
+        })
     }
 
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {

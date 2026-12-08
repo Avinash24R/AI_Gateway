@@ -9,11 +9,11 @@ use crate::{
     auth::{
         api_key::{extract_api_key, validate_api_key},
         keystore,
+        throttle::client_addr,
     },
     errors::app_error::{AppError, AppErrorKind},
     services::ollama::AppState,
 };
-
 
 #[derive(Clone, Debug)]
 pub struct AuthenticatedClient {
@@ -53,7 +53,25 @@ pub async fn auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Result<Response, Response> {
+    // Refuse before any database lookup once an address has failed too often.
+    let addr = client_addr(request.headers());
+    if let Some(wait) = state.auth_throttle.blocked_for(&addr) {
+        crate::metrics::global()
+            .auth_throttled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(AppError {
+            kind: AppErrorKind::AuthThrottled {
+                retry_after_seconds: wait,
+            },
+            request_id: request_id_of(&request),
+        }
+        .into_response());
+    }
     let unauthorized = |request: &Request| {
+        state.auth_throttle.record_failure(&addr);
+        crate::metrics::global()
+            .auth_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         AppError {
             kind: AppErrorKind::Unauthorized,
             request_id: request_id_of(request),
@@ -70,7 +88,12 @@ pub async fn auth_middleware(
         None => match keystore::lookup(&state.db, &provided_key).await {
             Ok(Some(record)) => {
                 // A database tenant may never impersonate a configured client.
-                if state.settings.clients.iter().any(|c| c.client_id == record.tenant) {
+                if state
+                    .settings
+                    .clients
+                    .iter()
+                    .any(|c| c.client_id == record.tenant)
+                {
                     return Err(unauthorized(&request));
                 }
                 AuthenticatedClient {
@@ -103,12 +126,32 @@ pub async fn admin_middleware(
     request: Request,
     next: Next,
 ) -> Result<Response, Response> {
-    let allowed = match (&state.settings.admin_api_key, extract_api_key(request.headers())) {
+    let addr = client_addr(request.headers());
+    if let Some(wait) = state.auth_throttle.blocked_for(&addr) {
+        crate::metrics::global()
+            .auth_throttled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Err(AppError {
+            kind: AppErrorKind::AuthThrottled {
+                retry_after_seconds: wait,
+            },
+            request_id: request_id_of(&request),
+        }
+        .into_response());
+    }
+    let allowed = match (
+        &state.settings.admin_api_key,
+        extract_api_key(request.headers()),
+    ) {
         (Some(expected), Some(provided)) => validate_api_key(&provided, expected),
         _ => false,
     };
 
     if !allowed {
+        state.auth_throttle.record_failure(&addr);
+        crate::metrics::global()
+            .auth_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Err(AppError {
             kind: AppErrorKind::Unauthorized,
             request_id: request_id_of(&request),
@@ -123,7 +166,7 @@ pub async fn admin_middleware(
 mod test {
     use axum::{
         body::Body,
-        http::{Request, StatusCode}
+        http::{Request, StatusCode},
     };
     use tower::ServiceExt;
 
@@ -131,9 +174,10 @@ mod test {
 
     #[tokio::test]
     async fn valid_api_key_is_allowed() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -158,9 +202,10 @@ mod test {
 
     #[tokio::test]
     async fn invalid_api_key_is_rejected() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -183,12 +228,12 @@ mod test {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
-
     #[tokio::test]
     async fn missing_api_key_is_rejected() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -212,9 +257,10 @@ mod test {
 
     #[tokio::test]
     async fn health_route_is_public() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 

@@ -12,13 +12,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::conn::RedisConn;
 use crate::models::chat::{ChatCompletionRequest, ChatResponse, ChatRole};
 
 const MIN_QUERY_CHARS: usize = 8;
 
 #[derive(Clone)]
 pub struct SemanticCache {
-    client: redis::Client,
+    client: RedisConn,
     ttl_seconds: u64,
     max_entries: usize,
     threshold: f32,
@@ -107,7 +108,10 @@ pub(crate) fn context_key(client_id: &str, request: &ChatCompletionRequest) -> O
 }
 
 /// Cache-boundary check: non-empty, finite, unit length, expected size.
-pub fn validate_vector(vector: &[f32], expected_dimensions: Option<usize>) -> Result<(), &'static str> {
+pub fn validate_vector(
+    vector: &[f32],
+    expected_dimensions: Option<usize>,
+) -> Result<(), &'static str> {
     if vector.is_empty() {
         return Err("embedding is empty");
     }
@@ -127,7 +131,11 @@ pub fn validate_vector(vector: &[f32], expected_dimensions: Option<usize>) -> Re
 }
 
 fn invalid_vector(reason: &'static str) -> redis::RedisError {
-    redis::RedisError::from((redis::ErrorKind::TypeError, "invalid embedding", reason.to_string()))
+    redis::RedisError::from((
+        redis::ErrorKind::TypeError,
+        "invalid embedding",
+        reason.to_string(),
+    ))
 }
 
 fn best_match(
@@ -165,7 +173,7 @@ impl SemanticCache {
             );
         }
         Ok(Self {
-            client,
+            client: RedisConn::new(client),
             ttl_seconds,
             max_entries,
             threshold,
@@ -184,7 +192,6 @@ impl SemanticCache {
         self
     }
 
-
     /// `embedding` must already be normalized (see [`normalize`]).
     #[cfg(test)]
     pub async fn lookup(
@@ -193,7 +200,8 @@ impl SemanticCache {
         embedding: &[f32],
         guard: &str,
     ) -> redis::RedisResult<Option<SemanticHit>> {
-        self.lookup_with_threshold(context, embedding, guard, self.threshold).await
+        self.lookup_with_threshold(context, embedding, guard, self.threshold)
+            .await
     }
 
     /// Like [`lookup`](Self::lookup) with a caller-chosen threshold, never
@@ -207,7 +215,7 @@ impl SemanticCache {
     ) -> redis::RedisResult<Option<SemanticHit>> {
         validate_vector(embedding, self.expected_dimensions).map_err(invalid_vector)?;
         let threshold = threshold.max(self.threshold);
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         let keys: Vec<String> = redis::cmd("LRANGE")
             .arg(context)
             .arg(0)
@@ -219,10 +227,8 @@ impl SemanticCache {
             return Ok(None);
         }
 
-        let raws: Vec<Option<String>> = redis::cmd("MGET")
-            .arg(&keys)
-            .query_async(&mut conn)
-            .await?;
+        let raws: Vec<Option<String>> =
+            redis::cmd("MGET").arg(&keys).query_async(&mut conn).await?;
 
         // Expired or corrupt entries are skipped instead of failing the lookup.
         let entries = raws
@@ -242,7 +248,8 @@ impl SemanticCache {
         guard: &str,
         response: &ChatResponse,
     ) -> redis::RedisResult<()> {
-        self.store_with_ttl(context, embedding, guard, response, self.ttl_seconds).await
+        self.store_with_ttl(context, embedding, guard, response, self.ttl_seconds)
+            .await
     }
 
     pub async fn store_with_ttl(
@@ -268,7 +275,7 @@ impl SemanticCache {
         })?;
 
         let entry_key = format!("sem:e:{}", uuid::Uuid::new_v4());
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
 
         let _: () = redis::pipe()
             .atomic()
@@ -441,7 +448,10 @@ mod tests {
         other_temp.temperature = Some(1.0);
         assert_ne!(base, context_key("c", &other_temp).unwrap());
 
-        assert_ne!(base, context_key("other-client", &request("Where is my order today?")).unwrap());
+        assert_ne!(
+            base,
+            context_key("other-client", &request("Where is my order today?")).unwrap()
+        );
     }
 
     fn cache(threshold: f32, max_entries: usize) -> SemanticCache {
@@ -460,12 +470,21 @@ mod tests {
         let cache = cache(0.9, 10);
 
         cache
-            .store(&ctx, normalize(vec![1.0, 0.0, 0.0]).unwrap(), "", &response("answer"))
+            .store(
+                &ctx,
+                normalize(vec![1.0, 0.0, 0.0]).unwrap(),
+                "",
+                &response("answer"),
+            )
             .await
             .unwrap();
 
         let similar = normalize(vec![1.0, 0.05, 0.0]).unwrap();
-        let hit = cache.lookup(&ctx, &similar, "").await.unwrap().expect("should hit");
+        let hit = cache
+            .lookup(&ctx, &similar, "")
+            .await
+            .unwrap()
+            .expect("should hit");
         assert_eq!(hit.response.choices[0].message.content, "answer");
         assert!(hit.similarity > 0.9);
 
@@ -473,7 +492,13 @@ mod tests {
         assert!(cache.lookup(&ctx, &different, "").await.unwrap().is_none());
 
         let other_ctx = format!("sem:idx:test-{}", uuid::Uuid::new_v4());
-        assert!(cache.lookup(&other_ctx, &similar, "").await.unwrap().is_none());
+        assert!(
+            cache
+                .lookup(&other_ctx, &similar, "")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -483,14 +508,23 @@ mod tests {
 
         for i in 0..6 {
             cache
-                .store(&ctx, normalize(vec![1.0, i as f32]).unwrap(), "", &response("x"))
+                .store(
+                    &ctx,
+                    normalize(vec![1.0, i as f32]).unwrap(),
+                    "",
+                    &response("x"),
+                )
                 .await
                 .unwrap();
         }
 
         let client = redis::Client::open("redis://127.0.0.1:6379/0").unwrap();
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
-        let len: usize = redis::cmd("LLEN").arg(&ctx).query_async(&mut conn).await.unwrap();
+        let len: usize = redis::cmd("LLEN")
+            .arg(&ctx)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
         assert_eq!(len, 3);
     }
 

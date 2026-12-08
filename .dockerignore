@@ -3,3 +3,11 @@ target/
 .env
 .env.*
 !.env.example
+deploy/
+tools/
+docs/
+.github/
+*.doc
+*.md
+*.ps1
+dump.rdb

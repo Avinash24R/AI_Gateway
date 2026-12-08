@@ -60,9 +60,9 @@ impl PricingTable {
         let mut prices = HashMap::new();
 
         for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-            let (model, rates) = entry
-                .split_once('=')
-                .ok_or_else(|| format!("MODEL_PRICING entry '{entry}' must look like model=in/out"))?;
+            let (model, rates) = entry.split_once('=').ok_or_else(|| {
+                format!("MODEL_PRICING entry '{entry}' must look like model=in/out")
+            })?;
             let (input, output) = rates
                 .split_once('/')
                 .ok_or_else(|| format!("MODEL_PRICING rates '{rates}' must look like in/out"))?;
@@ -93,7 +93,11 @@ impl PricingTable {
     fn price_for(&self, model: &str) -> Price {
         self.prices
             .get(model)
-            .or_else(|| model.strip_suffix(":latest").and_then(|m| self.prices.get(m)))
+            .or_else(|| {
+                model
+                    .strip_suffix(":latest")
+                    .and_then(|m| self.prices.get(m))
+            })
             // Unknown models are priced like the baseline so we never invent savings.
             .copied()
             .unwrap_or(self.baseline_price)

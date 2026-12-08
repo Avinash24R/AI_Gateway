@@ -1,7 +1,7 @@
 # Security hardening of the cache: what changed, why it helps, and what it does to cost
 
 This round responds to a design review of the TIRAC safe-caching policy. Every change below is in the code and
-covered by automated tests (130 passing, run three times on an empty database with no `.env`, as CI does).
+covered by automated tests (157 passing, run three times on an empty database with no `.env`, as CI does).
 
 ## 1. What was wrong or weak, and what we did
 

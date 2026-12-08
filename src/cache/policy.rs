@@ -33,7 +33,8 @@ transactions,payment,paid,spent,spend,yesterday,last week,this month,my statemen
 /// First-person words: the answer may depend on who asks, so only exact repeats
 /// are served (never fuzzy matches). Matched as whole words.
 pub const DEFAULT_PERSONAL_TERMS: &str = "my,mine,me,our,ours";
-pub const DEFAULT_EXACT_ONLY: &str = "```,def ,fn ,select ,function ,class ,traceback,exception,import ,#include";
+pub const DEFAULT_EXACT_ONLY: &str =
+    "```,def ,fn ,select ,function ,class ,traceback,exception,import ,#include";
 pub const DEFAULT_PRODUCT_TERMS: &str =
     "price,pricing,in stock,availability,discount,subscription,shipping,plan";
 
@@ -60,7 +61,9 @@ impl CacheContext {
             || value.len() > MAX_HEADER_VALUE
             || !value.chars().all(|c| c.is_ascii_graphic() || c == ' ')
         {
-            return Err("x-cache-scope / x-context-version must be 1-128 printable ASCII characters");
+            return Err(
+                "x-cache-scope / x-context-version must be 1-128 printable ASCII characters",
+            );
         }
         Ok(value.to_string())
     }
@@ -217,7 +220,11 @@ impl TiracPolicy {
                 reason: Some(term.clone()),
             };
         }
-        if let Some(term) = self.personal_terms.iter().find(|t| has_word_term(&words, t)) {
+        if let Some(term) = self
+            .personal_terms
+            .iter()
+            .find(|t| has_word_term(&words, t))
+        {
             return Decision {
                 eligibility: Eligibility::ExactOnly,
                 category: "personal",
@@ -323,9 +330,18 @@ impl TiracPolicy {
 fn normalize_words(text: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '\'' {
+                c
+            } else {
+                ' '
+            }
+        })
         .collect();
-    format!(" {} ", cleaned.split_whitespace().collect::<Vec<_>>().join(" "))
+    format!(
+        " {} ",
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
 }
 
 fn has_word_term(normalized: &str, term: &str) -> bool {
@@ -388,18 +404,30 @@ mod tests {
     #[test]
     fn classifies_by_risk() {
         let p = policy();
-        assert_eq!(p.classify_for_test(&req("What is my balance?")).eligibility, Eligibility::NonCacheable);
         assert_eq!(
-            p.classify_for_test(&req("What is my account balance please")).eligibility,
+            p.classify_for_test(&req("What is my balance?")).eligibility,
             Eligibility::NonCacheable
         );
         assert_eq!(
-            p.classify_for_test(&req("Explain this: ```let x = 1;```")).eligibility,
+            p.classify_for_test(&req("What is my account balance please"))
+                .eligibility,
+            Eligibility::NonCacheable
+        );
+        assert_eq!(
+            p.classify_for_test(&req("Explain this: ```let x = 1;```"))
+                .eligibility,
             Eligibility::ExactOnly
         );
         let product = p.classify_for_test(&req("What is the pricing for the team tier?"));
-        assert_eq!((product.eligibility, product.category), (Eligibility::Cacheable, "product"));
-        assert_eq!(p.classify_for_test(&req("How do I reset a router?")).category, "general");
+        assert_eq!(
+            (product.eligibility, product.category),
+            (Eligibility::Cacheable, "product")
+        );
+        assert_eq!(
+            p.classify_for_test(&req("How do I reset a router?"))
+                .category,
+            "general"
+        );
     }
 
     #[test]
@@ -408,9 +436,15 @@ mod tests {
         let mut r = req("hello there friend");
         r.messages.insert(
             0,
-            ChatMessageRequest { role: ChatRole::System, content: "User password is x".into() },
+            ChatMessageRequest {
+                role: ChatRole::System,
+                content: "User password is x".into(),
+            },
         );
-        assert_eq!(p.classify_for_test(&r).eligibility, Eligibility::NonCacheable);
+        assert_eq!(
+            p.classify_for_test(&r).eligibility,
+            Eligibility::NonCacheable
+        );
         assert_eq!(
             p.classify_for_test(&req("my order ```code```")).eligibility,
             Eligibility::NonCacheable
@@ -428,8 +462,28 @@ mod tests {
         assert_eq!(reference, k("a", 0, &base));
         assert_ne!(reference, k("b", 0, &base));
         assert_ne!(reference, k("a", 1, &base));
-        assert_ne!(reference, k("a", 0, &CacheContext { scope: Some("admin".into()), ..base.clone() }));
-        assert_ne!(reference, k("a", 0, &CacheContext { context_version: Some("v2".into()), ..base.clone() }));
+        assert_ne!(
+            reference,
+            k(
+                "a",
+                0,
+                &CacheContext {
+                    scope: Some("admin".into()),
+                    ..base.clone()
+                }
+            )
+        );
+        assert_ne!(
+            reference,
+            k(
+                "a",
+                0,
+                &CacheContext {
+                    context_version: Some("v2".into()),
+                    ..base.clone()
+                }
+            )
+        );
         let mut other_model = r.clone();
         other_model.model = "n".into();
         assert_ne!(reference, p.exact_key("a", 0, &base, &other_model).unwrap());
@@ -441,7 +495,10 @@ mod tests {
         let b = TiracPolicy::new("another-secret-9876543210", "", "", "", "", 0.97, 900).unwrap();
         let r = req("How do I reset a router?");
         let c = CacheContext::default();
-        assert_ne!(a.exact_key("t", 0, &c, &r).unwrap(), b.exact_key("t", 0, &c, &r).unwrap());
+        assert_ne!(
+            a.exact_key("t", 0, &c, &r).unwrap(),
+            b.exact_key("t", 0, &c, &r).unwrap()
+        );
         assert!(!a.namespace_key("tenant-xyz").contains("tenant-xyz"));
     }
 
@@ -455,7 +512,10 @@ mod tests {
 
     #[test]
     fn header_values_are_validated() {
-        assert_eq!(CacheContext::sanitize(" role:admin ").unwrap(), "role:admin");
+        assert_eq!(
+            CacheContext::sanitize(" role:admin ").unwrap(),
+            "role:admin"
+        );
         assert!(CacheContext::sanitize("").is_err());
         assert!(CacheContext::sanitize("bad\nvalue").is_err());
         assert!(CacheContext::sanitize(&"x".repeat(200)).is_err());
@@ -465,9 +525,15 @@ mod tests {
     fn personal_and_identifier_requests_are_exact_only() {
         let p = policy();
         let personal = p.classify_for_test(&req("how do I change my router name"));
-        assert_eq!((personal.eligibility, personal.category), (Eligibility::ExactOnly, "personal"));
+        assert_eq!(
+            (personal.eligibility, personal.category),
+            (Eligibility::ExactOnly, "personal")
+        );
         let ident = p.classify_for_test(&req("what is the status of ticket 90210 in the queue"));
-        assert_eq!((ident.eligibility, ident.category), (Eligibility::ExactOnly, "identifier"));
+        assert_eq!(
+            (ident.eligibility, ident.category),
+            (Eligibility::ExactOnly, "identifier")
+        );
         let vague = p.classify_for_test(&req("what is the balance of account 9281"));
         assert_ne!(vague.eligibility, Eligibility::Cacheable);
     }
@@ -480,7 +546,11 @@ mod tests {
             "How much did I spend yesterday on food",
             "Has my payment been processed yet",
         ] {
-            assert_eq!(p.classify_for_test(&req(text)).eligibility, Eligibility::NonCacheable, "{text}");
+            assert_eq!(
+                p.classify_for_test(&req(text)).eligibility,
+                Eligibility::NonCacheable,
+                "{text}"
+            );
         }
     }
 
@@ -489,20 +559,41 @@ mod tests {
         let p = policy();
         // "otp" inside "footpath" and "me" inside "some" must not trigger.
         let r = p.classify_for_test(&req("what is the best footpath width for some parks"));
-        assert_eq!((r.eligibility, r.category), (Eligibility::Cacheable, "general"));
+        assert_eq!(
+            (r.eligibility, r.category),
+            (Eligibility::Cacheable, "general")
+        );
     }
 
     #[test]
     fn requested_mode_can_only_restrict() {
         let p = policy();
         let general = req("how do i reset the home router");
-        assert_eq!(p.classify(&general, None).eligibility, Eligibility::Cacheable);
-        assert_eq!(p.classify(&general, Some(RequestedMode::ExactOnly)).eligibility, Eligibility::ExactOnly);
-        assert_eq!(p.classify(&general, Some(RequestedMode::Bypass)).eligibility, Eligibility::NonCacheable);
+        assert_eq!(
+            p.classify(&general, None).eligibility,
+            Eligibility::Cacheable
+        );
+        assert_eq!(
+            p.classify(&general, Some(RequestedMode::ExactOnly))
+                .eligibility,
+            Eligibility::ExactOnly
+        );
+        assert_eq!(
+            p.classify(&general, Some(RequestedMode::Bypass))
+                .eligibility,
+            Eligibility::NonCacheable
+        );
         // A sensitive request stays blocked whatever the caller asks for.
         let sensitive = req("what is my account balance");
-        assert_eq!(p.classify(&sensitive, Some(RequestedMode::ExactOnly)).eligibility, Eligibility::NonCacheable);
-        assert_eq!(RequestedMode::parse("bypass"), Ok(Some(RequestedMode::Bypass)));
+        assert_eq!(
+            p.classify(&sensitive, Some(RequestedMode::ExactOnly))
+                .eligibility,
+            Eligibility::NonCacheable
+        );
+        assert_eq!(
+            RequestedMode::parse("bypass"),
+            Ok(Some(RequestedMode::Bypass))
+        );
         assert_eq!(RequestedMode::parse("tenant_private"), Ok(None));
         assert!(RequestedMode::parse("public_shared").is_err());
     }
@@ -511,9 +602,18 @@ mod tests {
     fn trusted_scope_and_embedding_model_are_part_of_the_keys() {
         let p = policy();
         let r = req("how do i reset the home router");
-        let user = CacheContext { trusted_scope: "role.user".into(), ..Default::default() };
-        let admin = CacheContext { trusted_scope: "role.admin".into(), ..Default::default() };
-        assert_ne!(p.exact_key("t", 0, &user, &r).unwrap(), p.exact_key("t", 0, &admin, &r).unwrap());
+        let user = CacheContext {
+            trusted_scope: "role.user".into(),
+            ..Default::default()
+        };
+        let admin = CacheContext {
+            trusted_scope: "role.admin".into(),
+            ..Default::default()
+        };
+        assert_ne!(
+            p.exact_key("t", 0, &user, &r).unwrap(),
+            p.exact_key("t", 0, &admin, &r).unwrap()
+        );
         assert_ne!(
             p.semantic_context("t", 0, &user, &r, "m1").unwrap(),
             p.semantic_context("t", 0, &admin, &r, "m1").unwrap()

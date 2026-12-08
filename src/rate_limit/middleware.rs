@@ -1,9 +1,9 @@
 use axum::{
+    Json,
     extract::{Request, State},
-    http::{header::RETRY_AFTER, StatusCode},
+    http::{StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -41,7 +41,12 @@ fn rate_limit_unavailable_response(request_id: &str) -> Response {
         }
     });
 
-    (StatusCode::SERVICE_UNAVAILABLE, [(RETRY_AFTER, "1")], Json(body)).into_response()
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(RETRY_AFTER, "1")],
+        Json(body),
+    )
+        .into_response()
 }
 
 pub async fn rate_limit_middleware(
@@ -87,10 +92,10 @@ pub async fn rate_limit_middleware(
 #[cfg(test)]
 mod tests {
     use axum::{
+        Router,
         body::Body,
         http::{Request, StatusCode},
         routing::get,
-        Router,
     };
     use tower::ServiceExt;
 
@@ -104,9 +109,10 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limiter_disabled_allows_request() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let mut app_state = crate::services::ollama::AppState::new(
             "http://127.0.0.1:1",
@@ -142,9 +148,10 @@ mod tests {
 
     #[tokio::test]
     async fn missing_authenticated_client_is_rejected() {
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
         let request = Request::builder()
@@ -162,8 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn valid_api_key_with_enabled_redis_is_rate_limited() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0")
-            .expect("invalid Redis URL");
+        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()
@@ -176,9 +182,10 @@ mod tests {
             .await
             .unwrap();
 
-        let pool = sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-            .await
-            .unwrap();
+        let pool =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+                .unwrap();
 
         let mut state = crate::services::ollama::AppState::new(
             "http://127.0.0.1:1",

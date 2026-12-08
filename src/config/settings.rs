@@ -185,7 +185,9 @@ pub fn parse_client_keys(spec: &str) -> Result<Vec<ClientCredential>, String> {
         let client_id = parts.next().unwrap_or("").trim();
         let api_key = parts
             .next()
-            .ok_or_else(|| format!("GATEWAY_API_KEYS entry '{entry}' must look like client:key[:scope]"))?
+            .ok_or_else(|| {
+                format!("GATEWAY_API_KEYS entry '{entry}' must look like client:key[:scope]")
+            })?
             .trim();
         let scope = parts.next().map(str::trim).unwrap_or(DEFAULT_SCOPE);
 

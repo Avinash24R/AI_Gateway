@@ -3,11 +3,11 @@ use std::time::Duration;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::sleep;
 
-use super::key::build_pending_key;
+use super::{conn::RedisConn, key::build_pending_key};
 
 #[derive(Clone)]
 pub struct RedisCache {
-    client: redis::Client,
+    client: RedisConn,
     ttl_seconds: u64,
     pending_lock_ttl_seconds: u64,
 }
@@ -25,7 +25,7 @@ impl RedisCache {
         // Configuration is validated by `try_new` (used at startup); this
         // constructor never panics and clamps to a usable minimum instead.
         Self {
-            client,
+            client: RedisConn::new(client),
             ttl_seconds: ttl_seconds.max(1),
             pending_lock_ttl_seconds: pending_lock_ttl_seconds.max(1),
         }
@@ -49,18 +49,19 @@ impl RedisCache {
                  can start a duplicate, paid inference"
             ));
         }
-        Ok(Self::new_with_pending_ttl(client, ttl_seconds, pending_lock_ttl_seconds))
+        Ok(Self::new_with_pending_ttl(
+            client,
+            ttl_seconds,
+            pending_lock_ttl_seconds,
+        ))
     }
 
     pub async fn get_json<T>(&self, key: &str) -> redis::RedisResult<Option<T>>
     where
         T: DeserializeOwned,
     {
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
-        let raw: Option<String> = redis::cmd("GET")
-            .arg(key)
-            .query_async(&mut conn)
-            .await?;
+        let mut conn = self.client.get().await?;
+        let raw: Option<String> = redis::cmd("GET").arg(key).query_async(&mut conn).await?;
 
         match raw {
             Some(value) => match serde_json::from_str(&value) {
@@ -87,18 +88,23 @@ impl RedisCache {
 
     /// Reads a per-tenant namespace counter (0 when never invalidated).
     pub async fn counter(&self, key: &str) -> redis::RedisResult<u64> {
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         let value: Option<u64> = redis::cmd("GET").arg(key).query_async(&mut conn).await?;
         Ok(value.unwrap_or(0))
     }
 
     /// Atomically increments a counter and returns the new value.
     pub async fn increment(&self, key: &str) -> redis::RedisResult<u64> {
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         redis::cmd("INCR").arg(key).query_async(&mut conn).await
     }
 
-    pub async fn set_json_ttl<T>(&self, key: &str, value: &T, ttl_seconds: u64) -> redis::RedisResult<()>
+    pub async fn set_json_ttl<T>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl_seconds: u64,
+    ) -> redis::RedisResult<()>
     where
         T: Serialize,
     {
@@ -110,7 +116,7 @@ impl RedisCache {
             ))
         })?;
 
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
         let _: () = redis::cmd("SET")
             .arg(key)
             .arg(payload)
@@ -123,11 +129,8 @@ impl RedisCache {
     }
 
     pub async fn delete(&self, key: &str) -> redis::RedisResult<()> {
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
-        let _: usize = redis::cmd("DEL")
-            .arg(key)
-            .query_async(&mut conn)
-            .await?;
+        let mut conn = self.client.get().await?;
+        let _: usize = redis::cmd("DEL").arg(key).query_async(&mut conn).await?;
         Ok(())
     }
 
@@ -135,7 +138,7 @@ impl RedisCache {
     pub async fn acquire_pending(&self, cache_key: &str) -> redis::RedisResult<Option<String>> {
         let pending_key = build_pending_key(cache_key);
         let ownership_token = uuid::Uuid::new_v4().to_string();
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
 
         let acquired: Option<String> = redis::cmd("SET")
             .arg(&pending_key)
@@ -156,7 +159,7 @@ impl RedisCache {
         ownership_token: &str,
     ) -> redis::RedisResult<bool> {
         let pending_key = build_pending_key(cache_key);
-        let mut conn = self.client.get_multiplexed_async_connection().await?;
+        let mut conn = self.client.get().await?;
 
         let script = redis::Script::new(
             r#"
@@ -205,8 +208,7 @@ mod tests {
     use super::*;
 
     fn redis_cache() -> RedisCache {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0")
-            .expect("invalid Redis URL");
+        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
         RedisCache::new(client, 2)
     }
 
@@ -216,7 +218,7 @@ mod tests {
         let key = "cache:test-hit-miss";
         let mut conn = cache
             .client
-            .get_multiplexed_async_connection()
+            .get()
             .await
             .expect("Redis must be running for cache integration tests");
 
@@ -249,7 +251,12 @@ mod tests {
         let token2 = cache.acquire_pending(cache_key).await.unwrap();
         assert!(token2.is_none());
 
-        assert!(cache.release_pending(cache_key, token1.as_ref().unwrap()).await.unwrap());
+        assert!(
+            cache
+                .release_pending(cache_key, token1.as_ref().unwrap())
+                .await
+                .unwrap()
+        );
         let token3 = cache.acquire_pending(cache_key).await.unwrap();
         assert!(token3.is_some());
     }
@@ -279,7 +286,12 @@ mod tests {
         let owner = cache.acquire_pending(cache_key).await.unwrap().unwrap();
 
         let wrong_owner = uuid::Uuid::new_v4().to_string();
-        assert!(!cache.release_pending(cache_key, &wrong_owner).await.unwrap());
+        assert!(
+            !cache
+                .release_pending(cache_key, &wrong_owner)
+                .await
+                .unwrap()
+        );
         assert!(cache.acquire_pending(cache_key).await.unwrap().is_none());
 
         assert!(cache.release_pending(cache_key, &owner).await.unwrap());
@@ -317,8 +329,7 @@ mod tests {
 
     #[tokio::test]
     async fn redis_unavailable_follows_fallback_policy() {
-        let client = redis::Client::open("redis://127.0.0.1:6399/0")
-            .expect("invalid Redis URL");
+        let client = redis::Client::open("redis://127.0.0.1:6399/0").expect("invalid Redis URL");
         let cache = RedisCache::new(client, 2);
 
         let result: redis::RedisResult<Option<serde_json::Value>> =

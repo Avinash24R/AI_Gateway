@@ -37,7 +37,11 @@ pub fn hash_key(key: &str) -> String {
 
 /// 64 hex characters from two random UUIDs (OS CSPRNG) with the gateway prefix.
 pub fn generate_key() -> String {
-    format!("{KEY_PREFIX}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    format!(
+        "{KEY_PREFIX}{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    )
 }
 
 /// Finds an active (not revoked) key. `Err` means the store is unreachable.
@@ -82,15 +86,21 @@ pub async fn create(pool: &PgPool, tenant: &str, scope: &str) -> Result<CreatedK
     .fetch_one(pool)
     .await?;
 
-    Ok(CreatedKey { key_id, tenant: tenant.to_string(), scope: scope.to_string(), api_key })
+    Ok(CreatedKey {
+        key_id,
+        tenant: tenant.to_string(),
+        scope: scope.to_string(),
+        api_key,
+    })
 }
 
 /// Returns true when a key was revoked by this call.
 pub async fn revoke(pool: &PgPool, key_id: Uuid) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
-        .bind(key_id)
-        .execute(pool)
-        .await?;
+    let result =
+        sqlx::query("UPDATE api_keys SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL")
+            .bind(key_id)
+            .execute(pool)
+            .await?;
     Ok(result.rows_affected() > 0)
 }
 
