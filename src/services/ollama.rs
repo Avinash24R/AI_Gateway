@@ -382,7 +382,12 @@ async fn call_ollama_once(
         .json(request)
         .send()
         .await
-        .map_err(|error| classify_reqwest_error(&error))?;
+        .map_err(|error| {
+            // The error text names the URL and the failure kind (DNS, TLS,
+            // refused, timeout). It never contains the API key or the prompt.
+            eprintln!("model server request failed: {error}");
+            classify_reqwest_error(&error)
+        })?;
 
     if !response.status().is_success() {
         let kind = match response.status() {
@@ -410,7 +415,11 @@ async fn call_ollama_once(
                     retry_after_seconds,
                 }
             }
-            _ => AppErrorKind::UpstreamFailure,
+            other => {
+                // Status only: the body may echo the prompt, so it is not logged.
+                eprintln!("model server returned HTTP {other} for the chat request");
+                AppErrorKind::UpstreamFailure
+            }
         };
         return Err(RetryOutcome::Permanent(kind));
     }
