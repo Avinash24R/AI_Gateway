@@ -24,7 +24,7 @@ COPY --from=builder /app/target/release/ai-gateway /usr/local/bin/ai-gateway
 
 USER gateway
 EXPOSE 3421
-HEALTHCHECK --interval=15s --timeout=3s --retries=5 \
+HEALTHCHECK --interval=15s --timeout=3s --start-period=30s --retries=5 \
     CMD curl -fsS http://127.0.0.1:3421/health || exit 1
 
 CMD ["ai-gateway"]
