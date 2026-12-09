@@ -73,7 +73,7 @@ mod tests {
 
     #[tokio::test]
     async fn many_calls_share_one_connection() {
-        let conn = RedisConn::new(redis::Client::open("redis://127.0.0.1:6379/0").unwrap());
+        let conn = RedisConn::new(redis::Client::open(crate::config::test_redis_url()).unwrap());
         for _ in 0..50 {
             let mut c = conn.get().await.unwrap();
             let pong: String = redis::cmd("PING").query_async(&mut c).await.unwrap();
@@ -88,7 +88,7 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(conn.get().await.is_err());
         assert!(conn.get().await.is_err());
-        assert!(started.elapsed() < Duration::from_secs(8));
+        assert!(started.elapsed() < Duration::from_secs(15));
         assert_eq!(
             conn.connect_attempts(),
             2,

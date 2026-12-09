@@ -208,7 +208,7 @@ mod tests {
     use super::*;
 
     fn redis_cache() -> RedisCache {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
+        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
         RedisCache::new(client, 2)
     }
 

@@ -190,7 +190,7 @@ mod tests {
 
     #[tokio::test]
     async fn redis_client_isolation_works() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
+        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()
@@ -219,7 +219,7 @@ mod tests {
 
     #[tokio::test]
     async fn redis_concurrent_requests_do_not_exceed_capacity() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
+        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()

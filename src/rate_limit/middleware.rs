@@ -169,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn valid_api_key_with_enabled_redis_is_rate_limited() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
+        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()

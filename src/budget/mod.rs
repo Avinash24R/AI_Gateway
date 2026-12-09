@@ -113,13 +113,13 @@ mod tests {
 
     fn budget(limit: u64) -> TokenBudget {
         TokenBudget::new(
-            redis::Client::open("redis://127.0.0.1:6379/0").unwrap(),
+            redis::Client::open(crate::config::test_redis_url()).unwrap(),
             limit,
         )
     }
 
     async fn reset(client_id: &str) {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").unwrap();
+        let client = redis::Client::open(crate::config::test_redis_url()).unwrap();
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
         let _: () = redis::cmd("DEL")
             .arg(TokenBudget::key(client_id, &TokenBudget::today()))

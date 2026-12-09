@@ -456,7 +456,7 @@ mod tests {
 
     fn cache(threshold: f32, max_entries: usize) -> SemanticCache {
         SemanticCache::new(
-            redis::Client::open("redis://127.0.0.1:6379/0").unwrap(),
+            redis::Client::open(crate::config::test_redis_url()).unwrap(),
             threshold,
             60,
             max_entries,
@@ -518,7 +518,7 @@ mod tests {
                 .unwrap();
         }
 
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").unwrap();
+        let client = redis::Client::open(crate::config::test_redis_url()).unwrap();
         let mut conn = client.get_multiplexed_async_connection().await.unwrap();
         let len: usize = redis::cmd("LLEN")
             .arg(&ctx)
@@ -530,7 +530,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_configuration() {
-        let client = redis::Client::open("redis://127.0.0.1:6379/0").unwrap();
+        let client = redis::Client::open(crate::config::test_redis_url()).unwrap();
         assert!(SemanticCache::new(client.clone(), 0.2, 60, 10).is_err());
         assert!(SemanticCache::new(client.clone(), 0.9, 0, 10).is_err());
         assert!(SemanticCache::new(client, 0.9, 60, 0).is_err());
