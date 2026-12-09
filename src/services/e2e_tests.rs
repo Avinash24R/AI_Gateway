@@ -530,6 +530,7 @@ async fn budget_blocks_model_calls_but_not_cache_hits() {
 
 #[tokio::test]
 async fn batch_items_are_processed_by_background_worker() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
     let (mut state, mock) = base_state(Mock::default()).await;
     state.batch_workers = 1;
     batch::spawn_workers(state.clone());

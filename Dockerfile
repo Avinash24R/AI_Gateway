@@ -6,12 +6,19 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo 'fn main() {}' > src/main.rs \
     && cargo build --release \
-    && rm -rf src target/release/deps/ai_gateway* target/release/ai-gateway*
+    && rm -rf src target/release/.fingerprint/ai-gateway-* \
+       target/release/deps/ai_gateway* target/release/ai-gateway*
 
 # Migrations are embedded into the binary at compile time (sqlx::migrate!).
 COPY migrations ./migrations
 COPY src ./src
-RUN cargo build --release
+# COPY keeps the files' old timestamps, which are older than the placeholder
+# build above. Touching main.rs makes cargo rebuild the real program, and the
+# size check fails the build loudly if a ~300 KB placeholder ever slips through
+# (the real binary is several MB).
+RUN touch src/main.rs \
+    && cargo build --release \
+    && test "$(stat -c %s target/release/ai-gateway)" -gt 3000000
 
 # ---- Stage 2: runtime -----------------------------------------------------
 FROM debian:bookworm-slim

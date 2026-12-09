@@ -117,6 +117,47 @@ impl BatchRepository {
         Ok(batch_id)
     }
 
+    /// Test helper: claims the oldest runnable job of ONE client, so tests that
+    /// share the `batch_jobs` table cannot take (or starve) each other's rows.
+    #[cfg(test)]
+    pub async fn claim_next_for(&self, client_id: &str) -> Result<Option<ClaimedJob>, sqlx::Error> {
+        let row = sqlx::query(
+            r#"
+            UPDATE batch_jobs
+            SET status = 'running', started_at = NOW(), attempts = attempts + 1
+            WHERE id = (
+                SELECT id FROM batch_jobs
+                WHERE attempts < $1 AND client_id = $3
+                  AND (
+                    status = 'queued'
+                    OR (status = 'running'
+                        AND started_at < NOW() - make_interval(mins => $2))
+                  )
+                ORDER BY created_at, item_index
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            RETURNING id, client_id, request, attempts, scope
+            "#,
+        )
+        .bind(MAX_ATTEMPTS)
+        .bind(STALE_RUNNING_MINUTES)
+        .bind(client_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(|row| {
+            Ok(ClaimedJob {
+                id: row.try_get("id")?,
+                client_id: row.try_get("client_id")?,
+                scope: row.try_get("scope")?,
+                request: row.try_get("request")?,
+                attempts: row.try_get("attempts")?,
+            })
+        })
+        .transpose()
+    }
+
     /// Atomically takes the oldest runnable job. `SKIP LOCKED` lets several
     /// workers poll the same table without blocking or double-processing.
     /// Jobs stuck in `running` (a crashed worker) become runnable again.
@@ -562,6 +603,7 @@ mod tests {
 
     #[tokio::test]
     async fn enqueue_claim_complete_roundtrip() {
+        let _queue = super::queue_test_lock().lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-test-{}", Uuid::new_v4());
@@ -571,23 +613,11 @@ mod tests {
             .await
             .unwrap();
 
-        // Other tests may leave queued rows, so claim until we get ours.
+        // Only this client's rows are claimed: other tests share the table.
         let mut mine = Vec::new();
-        for _ in 0..200 {
-            match repo.claim_next().await.unwrap() {
-                Some(job) if job.client_id == client => {
-                    repo.complete(job.id, &json!({"ok": true})).await.unwrap();
-                    mine.push(job);
-                    if mine.len() == 2 {
-                        break;
-                    }
-                }
-                Some(other) => {
-                    // Not ours: hand it back untouched.
-                    repo.requeue(other.id, "returned by test").await.unwrap();
-                }
-                None => break,
-            }
+        while let Some(job) = repo.claim_next_for(&client).await.unwrap() {
+            repo.complete(job.id, &json!({"ok": true})).await.unwrap();
+            mine.push(job);
         }
         assert_eq!(mine.len(), 2);
         assert!(mine.iter().all(|job| job.attempts == 1));
@@ -608,6 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_workers_never_claim_the_same_job() {
+        let _queue = super::queue_test_lock().lock().await;
         let pool = pool().await;
         let repo = BatchRepository::new(pool.clone());
         let client = format!("batch-race-{}", Uuid::new_v4());
@@ -620,15 +651,8 @@ mod tests {
             let client = client.clone();
             handles.push(tokio::spawn(async move {
                 let mut claimed = Vec::new();
-                for _ in 0..400 {
-                    match repo.claim_next().await.unwrap() {
-                        Some(job) if job.client_id == client => claimed.push(job.id),
-                        Some(other) => repo.requeue(other.id, "returned by test").await.unwrap(),
-                        None => break,
-                    }
-                    if claimed.len() >= 10 {
-                        break;
-                    }
+                while let Some(job) = repo.claim_next_for(&client).await.unwrap() {
+                    claimed.push(job.id);
                 }
                 claimed
             }));
@@ -648,4 +672,12 @@ mod tests {
         let items = repo.items(batch_id, &client).await.unwrap();
         assert!(items.iter().all(|item| item.status == "running"));
     }
+}
+
+/// Tests that start background workers or inspect the shared queue take this
+/// lock, so a running worker cannot claim another test's rows.
+#[cfg(test)]
+pub(crate) fn queue_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }

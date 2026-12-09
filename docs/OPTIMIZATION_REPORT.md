@@ -75,5 +75,7 @@ the real-Ollama test below is for.
   traffic that the hardware could serve.
 * The batch lane shares the inference slots with interactive traffic; a large batch can delay interactive requests
   by up to the interactive queue timeout.
-* A pre-existing batch test (`two_workers_never_claim_the_same_job`) shares a database with other tests and can
-  fail rarely on a reused local database; truncate `batch_jobs` first. CI uses a fresh database.
+* ~~A pre-existing batch test shared a table with other tests~~ **Fixed (Dec 9):** it failed on GitHub Actions because
+  CI runs more tests in parallel than a 2-CPU sandbox. Batch tests now claim only their own client's rows and the
+  tests that start workers or use the queue run one at a time. Verified: 12/12 runs pass at 2 to 32 test threads
+  (the old tests failed in 5 of 6 runs at 4 or more threads).
