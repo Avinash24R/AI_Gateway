@@ -500,7 +500,10 @@ pub(crate) async fn call_ollama_with_retry(
 }
 
 async fn health() -> impl IntoResponse {
-    (StatusCode::OK, "task is alive")
+    (
+        StatusCode::OK,
+        "AI Gateway server is running — made by AVinash",
+    )
 }
 
 pub(crate) fn should_cache_response(stream: bool, upstream_succeeded: bool) -> bool {
