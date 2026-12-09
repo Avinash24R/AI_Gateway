@@ -174,10 +174,7 @@ mod test {
 
     #[tokio::test]
     async fn valid_api_key_is_allowed() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -202,10 +199,7 @@ mod test {
 
     #[tokio::test]
     async fn invalid_api_key_is_rejected() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -230,10 +224,7 @@ mod test {
 
     #[tokio::test]
     async fn missing_api_key_is_rejected() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 
@@ -257,10 +248,7 @@ mod test {
 
     #[tokio::test]
     async fn health_route_is_public() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
 

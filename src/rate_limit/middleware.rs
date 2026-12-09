@@ -109,10 +109,7 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limiter_disabled_allows_request() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let mut app_state = crate::services::ollama::AppState::new(
             "http://127.0.0.1:1",
@@ -148,10 +145,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_authenticated_client_is_rejected() {
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let app = create_app("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
         let request = Request::builder()
@@ -182,10 +176,7 @@ mod tests {
             .await
             .unwrap();
 
-        let pool =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap();
+        let pool = crate::config::test_database_pool().await;
 
         let mut state = crate::services::ollama::AppState::new(
             "http://127.0.0.1:1",
@@ -230,9 +221,7 @@ mod tests {
     async fn redis_unavailable_returns_503() {
         let state = crate::services::ollama::AppState::new(
             "http://127.0.0.1:1",
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-                .unwrap(),
+            crate::config::test_database_pool().await,
             AppSettings::new("test-secret"),
         );
 

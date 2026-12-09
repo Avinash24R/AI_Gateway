@@ -401,6 +401,13 @@ async fn call_ollama_once(
                 );
                 AppErrorKind::UpstreamFailure
             }
+            StatusCode::PAYMENT_REQUIRED => {
+                // Operator problem: the Ollama account has no credits or plan.
+                eprintln!(
+                    "model server returned 402: the Ollama account needs usage credits or a plan (ollama.com/plans)"
+                );
+                AppErrorKind::UpstreamFailure
+            }
             StatusCode::TOO_MANY_REQUESTS => {
                 // Ollama Cloud usage/concurrency limit: ask the client to retry later.
                 let retry_after_seconds = response
@@ -782,12 +789,7 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_expiration_maps_to_timeout() {
-        let Ok(pool) =
-            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
-                .await
-        else {
-            return;
-        };
+        let pool = crate::config::test_database_pool().await;
 
         let state = AppState::new("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
         let request = OllamaChatRequest {
