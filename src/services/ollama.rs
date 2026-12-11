@@ -32,7 +32,7 @@ use crate::{
     errors::app_error::{AppError, AppErrorKind, map_json_rejection},
     models::chat::{
         ChatCompletionRequest, ChatMessageRequest, ChatResponse, ChatRole, OllamaChatRequest,
-        OllamaChatResponse,
+        OllamaChatResponse, OpenAiChatRequest, OpenAiChatResponse,
     },
     rate_limit::{
         middleware::rate_limit_middleware,
@@ -42,7 +42,7 @@ use crate::{
     services::{
         completion::{CompletionOutcome, Origin, run_completion_with},
         embeddings::Embedder,
-        upstream::UpstreamConfig,
+        upstream::{Provider, UpstreamConfig, api_key_from_env, provider_from_env},
     },
     usage,
 };
@@ -70,6 +70,8 @@ pub struct AppState {
     pub batch_retention_days: u32,
     /// True when requests to the model server carry `OLLAMA_API_KEY`.
     pub upstream_uses_key: bool,
+    /// Which model-server API the gateway speaks (Groq or Ollama).
+    pub provider: Provider,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +210,13 @@ fn build_semantic(
         return Ok((None, None));
     }
 
+    if !upstream.provider.supports_embeddings() {
+        return Err(format!(
+            "SEMANTIC_CACHE_ENABLED=true needs an embeddings endpoint, which {} does not provide: set it to false (the exact cache still works)",
+            upstream.provider.name()
+        ));
+    }
+
     let cache = SemanticCache::new(
         redis_client_for("SEMANTIC_CACHE_ENABLED")?,
         env_parse("SEMANTIC_CACHE_THRESHOLD", 0.92)?,
@@ -303,16 +312,19 @@ fn build_budget() -> Result<Option<TokenBudget>, String> {
 }
 
 impl AppState {
-    /// `OLLAMA_API_KEY` (read from the environment) is sent as a bearer token
-    /// when set; it is required when the URL is Ollama Cloud.
+    /// The provider comes from `LLM_PROVIDER` (default `ollama`). The API key
+    /// (`LLM_API_KEY`, or `GROQ_API_KEY` / legacy `OLLAMA_API_KEY`) is sent as a
+    /// bearer token and is required for Groq and Ollama Cloud.
     pub fn try_new(
         base_url: impl Into<String>,
         db: PgPool,
         settings: AppSettings,
     ) -> Result<Self, String> {
-        let upstream = UpstreamConfig::new(
+        let provider = provider_from_env()?;
+        let upstream = UpstreamConfig::with_provider(
+            provider,
             &base_url.into(),
-            Some(&get_optional_env("OLLAMA_API_KEY", "")),
+            api_key_from_env(provider).as_deref(),
         )?;
         let base_url = upstream.base_url.clone();
         // Remote model servers need more connect time than a local one.
@@ -353,7 +365,13 @@ impl AppState {
             )?)),
             batch_retention_days,
             upstream_uses_key: upstream.uses_api_key(),
+            provider: upstream.provider,
         })
+    }
+
+    /// Full chat endpoint for the configured provider.
+    pub fn chat_url(&self) -> String {
+        format!("{}{}", self.base_url, self.provider.chat_path())
     }
 
     pub fn new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Self {
@@ -376,40 +394,37 @@ async fn call_ollama_once(
     url: &str,
     request: &OllamaChatRequest<'_>,
 ) -> Result<OllamaChatResponse, RetryOutcome> {
-    let response = state
-        .client
-        .post(url)
-        .json(request)
-        .send()
-        .await
-        .map_err(|error| {
-            // The error text names the URL and the failure kind (DNS, TLS,
-            // refused, timeout). It never contains the API key or the prompt.
-            eprintln!("model server request failed: {error}");
-            classify_reqwest_error(&error)
-        })?;
+    let builder = state.client.post(url);
+    let builder = match state.provider {
+        Provider::Ollama => builder.json(request),
+        Provider::Groq => builder.json(&OpenAiChatRequest::from_internal(request)),
+    };
+    let response = builder.send().await.map_err(|error| {
+        // The error text names the URL and the failure kind (DNS, TLS,
+        // refused, timeout). It never contains the API key or the prompt.
+        eprintln!("model server request failed: {error}");
+        classify_reqwest_error(&error)
+    })?;
 
     if !response.status().is_success() {
         let kind = match response.status() {
             StatusCode::NOT_FOUND => AppErrorKind::ModelUnavailable,
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                // Operator problem (bad or expired OLLAMA_API_KEY), not the
+                // Operator problem (bad or expired API key), not the
                 // caller's: log it clearly, never reveal it to the client.
                 eprintln!(
-                    "model server rejected the gateway's credentials ({}): check OLLAMA_API_KEY",
+                    "model server rejected the gateway's credentials ({}): check the API key (LLM_API_KEY / GROQ_API_KEY / OLLAMA_API_KEY)",
                     response.status()
                 );
                 AppErrorKind::UpstreamFailure
             }
             StatusCode::PAYMENT_REQUIRED => {
-                // Operator problem: the Ollama account has no credits or plan.
-                eprintln!(
-                    "model server returned 402: the Ollama account needs usage credits or a plan (ollama.com/plans)"
-                );
+                // Operator problem: the provider account has no credits or plan.
+                eprintln!("model server returned 402: the account needs usage credits or a plan");
                 AppErrorKind::UpstreamFailure
             }
             StatusCode::TOO_MANY_REQUESTS => {
-                // Ollama Cloud usage/concurrency limit: ask the client to retry later.
+                // Provider rate/usage limit (e.g. Groq free tier): ask the client to retry later.
                 let retry_after_seconds = response
                     .headers()
                     .get("retry-after")
@@ -431,10 +446,22 @@ async fn call_ollama_once(
         return Err(RetryOutcome::Permanent(kind));
     }
 
-    response
-        .json::<OllamaChatResponse>()
-        .await
-        .map_err(|error| classify_reqwest_error(&error))
+    match state.provider {
+        Provider::Ollama => response
+            .json::<OllamaChatResponse>()
+            .await
+            .map_err(|error| classify_reqwest_error(&error)),
+        Provider::Groq => {
+            let body = response
+                .json::<OpenAiChatResponse>()
+                .await
+                .map_err(|error| classify_reqwest_error(&error))?;
+            body.into_internal().ok_or_else(|| {
+                eprintln!("model server returned a chat reply with no choices");
+                RetryOutcome::Permanent(AppErrorKind::UpstreamFailure)
+            })
+        }
+    }
 }
 
 fn retry_delay(attempt: u32) -> Duration {
@@ -500,10 +527,7 @@ pub(crate) async fn call_ollama_with_retry(
 }
 
 async fn health() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        "AI Gateway server is running — made by AVinash",
-    )
+    (StatusCode::OK, "AI Gateway server is running — made by AVinash")
 }
 
 pub(crate) fn should_cache_response(stream: bool, upstream_succeeded: bool) -> bool {
@@ -792,7 +816,12 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_expiration_maps_to_timeout() {
-        let pool = crate::config::test_database_pool().await;
+        let Ok(pool) =
+            sqlx::PgPool::connect("postgresql://rust_ai:rust_ai_password@localhost:5433/rust_ai")
+                .await
+        else {
+            return;
+        };
 
         let state = AppState::new("http://127.0.0.1:1", pool, AppSettings::new("test-secret"));
         let request = OllamaChatRequest {

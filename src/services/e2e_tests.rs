@@ -42,6 +42,8 @@ use crate::{
     },
 };
 
+const REDIS_URL: &str = "redis://127.0.0.1:6379/0";
+
 #[derive(Clone, Default)]
 struct Mock {
     chat_models: Arc<Mutex<Vec<String>>>,
@@ -51,6 +53,8 @@ struct Mock {
     auth_seen: Arc<Mutex<Vec<Option<String>>>>,
     /// When non-zero, chat answers with this status instead of a completion.
     force_status: u16,
+    /// Raw JSON bodies of the OpenAI-style (Groq) chat requests received.
+    bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Mock {
@@ -103,6 +107,46 @@ async fn mock_chat(
     .into_response()
 }
 
+/// Groq-style (OpenAI-compatible) chat endpoint.
+async fn mock_openai_chat(
+    State(mock): State<Mock>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    mock.auth_seen.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string),
+    );
+    mock.bodies.lock().unwrap().push(body.clone());
+    if mock.force_status != 0 {
+        let status = StatusCode::from_u16(mock.force_status).unwrap();
+        let mut response = status.into_response();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            response
+                .headers_mut()
+                .insert("retry-after", "7".parse().unwrap());
+        }
+        return response;
+    }
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    mock.chat_models.lock().unwrap().push(model.clone());
+    Json(json!({
+        "id": "chatcmpl-mock",
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": format!("answer from {model}"),
+                         "reasoning": "hidden chain of thought" },
+            "finish_reason": "stop"
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150 }
+    }))
+    .into_response()
+}
+
 /// Bag-of-words embedding: texts sharing most words get a high cosine score.
 async fn mock_embed(Json(body): Json<Value>) -> Json<Value> {
     let text = body["input"].as_str().unwrap_or_default().to_lowercase();
@@ -123,6 +167,7 @@ async fn start_mock(mock: Mock) -> String {
     let app = Router::new()
         .route("/api/chat", post(mock_chat))
         .route("/api/embed", post(mock_embed))
+        .route("/openai/v1/chat/completions", post(mock_openai_chat))
         .with_state(mock);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -147,7 +192,7 @@ fn test_embedder(url: &str) -> Embedder {
 }
 
 fn redis() -> redis::Client {
-    redis::Client::open(crate::config::test_redis_url()).unwrap()
+    redis::Client::open(REDIS_URL).unwrap()
 }
 
 /// State wired to the mock, with every optional feature switched OFF so each
@@ -2007,5 +2052,140 @@ async fn upstream_429_becomes_503_overloaded_with_the_servers_retry_after() {
             }
         ),
         "got {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Groq (OpenAI-compatible) provider.
+// ---------------------------------------------------------------------------
+
+fn as_groq(state: &mut AppState, key: &str) {
+    let upstream = crate::services::upstream::UpstreamConfig::with_provider(
+        crate::services::upstream::Provider::Groq,
+        &state.base_url,
+        Some(key),
+    )
+    .unwrap();
+    state.provider = upstream.provider;
+    state.client = upstream
+        .client(
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn groq_provider_uses_openai_format_key_and_reports_real_usage() {
+    let (mut state, mock) = base_state(Mock::default()).await;
+    as_groq(&mut state, "gsk_test_key_123456");
+    let mut request = chat("openai/gpt-oss-20b", "what is a mutex");
+    request.max_tokens = Some(64);
+    request.temperature = Some(0.2);
+
+    let out = call(&state, &unique_client(), request)
+        .await
+        .expect("completion");
+
+    // The answer text and the token counts come from the OpenAI-style reply.
+    assert_eq!(
+        out.response.choices[0].message.content,
+        "answer from openai/gpt-oss-20b"
+    );
+    assert_eq!(out.response.usage.prompt_tokens, 100);
+    assert_eq!(out.response.usage.completion_tokens, 50);
+    // The private "reasoning" field is not passed on to callers.
+    assert!(
+        !serde_json::to_string(&out.response)
+            .unwrap()
+            .contains("hidden chain")
+    );
+
+    // The request went to the OpenAI route in OpenAI shape, with the bearer key.
+    assert_eq!(
+        mock.auth_seen.lock().unwrap().clone(),
+        vec![Some("Bearer gsk_test_key_123456".to_string())]
+    );
+    let body = mock.bodies.lock().unwrap()[0].clone();
+    assert_eq!(body["model"], "openai/gpt-oss-20b");
+    assert_eq!(body["max_tokens"], 64);
+    assert!(body.get("options").is_none());
+    assert_eq!(body["stream"], false);
+    assert_eq!(mock.calls(), 1);
+}
+
+#[tokio::test]
+async fn groq_rate_limit_becomes_503_with_retry_after() {
+    let (mut state, _mock) = base_state(Mock {
+        force_status: 429,
+        ..Mock::default()
+    })
+    .await;
+    as_groq(&mut state, "gsk_test_key_123456");
+    let err = call(
+        &state,
+        &unique_client(),
+        chat("openai/gpt-oss-20b", "queue question"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppErrorKind::Overloaded {
+                retry_after_seconds: 7
+            }
+        ),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn groq_auth_failure_is_a_generic_502_without_the_key() {
+    let (mut state, _mock) = base_state(Mock {
+        force_status: 401,
+        ..Mock::default()
+    })
+    .await;
+    as_groq(&mut state, "gsk_test_key_123456");
+    let err = call(
+        &state,
+        &unique_client(),
+        chat("openai/gpt-oss-20b", "sorting question"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, AppErrorKind::UpstreamFailure), "got {err:?}");
+    assert!(!format!("{err:?}").contains("gsk_"));
+}
+
+#[tokio::test]
+async fn groq_cached_answers_skip_the_provider() {
+    let (mut state, mock) = base_state(Mock::default()).await;
+    as_groq(&mut state, "gsk_test_key_123456");
+    state.cache = Some(RedisCache::new(redis(), 60));
+    let client = unique_client();
+    let first = call(
+        &state,
+        &client,
+        chat("openai/gpt-oss-20b", "explain a semaphore briefly"),
+    )
+    .await
+    .unwrap();
+    let second = call(
+        &state,
+        &client,
+        chat("openai/gpt-oss-20b", "explain a semaphore briefly"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.calls(),
+        1,
+        "second identical request must be a cache hit"
+    );
+    assert_eq!(
+        first.response.choices[0].message.content,
+        second.response.choices[0].message.content
     );
 }

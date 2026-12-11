@@ -48,9 +48,9 @@ if [[ "$code" == "200" ]]; then
   fi
 else
   case "$code" in
-    404) hint="the model is not installed: docker compose exec ollama ollama pull <ROUTER_SMALL_MODEL>" ;;
-    429) hint="rate limit or daily token budget reached; wait, or raise DAILY_TOKEN_BUDGET" ;;
-    502|503|504) hint="gateway cannot reach the model server: check OLLAMA_BASE_URL and that Ollama is running" ;;
+    404) hint="the model name is not available: check ROUTER_SMALL_MODEL / ROUTER_LARGE_MODEL in .env (Groq: curl -H \"Authorization: Bearer \$GROQ_API_KEY\" https://api.groq.com/openai/v1/models)" ;;
+    429) hint="gateway rate limit or daily token budget reached; wait, or raise DAILY_TOKEN_BUDGET" ;;
+    502|503|504) hint="the model provider call failed: run docker compose logs --tail 20 gateway (bad or missing API key, no credits, provider down)" ;;
     *) hint="docker compose logs gateway" ;;
   esac
   bad "chat completion -> ${code:-no response}" "$hint"

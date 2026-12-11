@@ -199,3 +199,16 @@ Oracle's console/firewall steps, and Ollama model downloads.
 * Limits: this was tested against a mock server, **not** against ollama.com (no network access to it here). Prompts
   sent to a cloud model server leave your infrastructure. Cloud concurrency limits depend on the plan; set
   `MAX_INFLIGHT_INFERENCES` to match. The semantic cache needs `/api/embed`, which a cloud key may not allow.
+
+## Groq (OpenAI-compatible) provider
+
+* `LLM_PROVIDER=groq|ollama` (default `ollama`, so old setups are unchanged). `LLM_BASE_URL` and `LLM_API_KEY` are the
+  generic names; `GROQ_API_KEY`, `OLLAMA_BASE_URL` and `OLLAMA_API_KEY` are accepted as provider-specific fallbacks.
+* For Groq the gateway posts OpenAI-style requests to `/openai/v1/chat/completions` and converts the reply to its
+  internal shape, so caching, routing, budgets, batch and cost tracking are unchanged. Token counts come from the
+  provider's `usage`. A reasoning model's private `reasoning` text is never forwarded to callers.
+* Startup refuses: Groq without a key; a key over remote `http://`; `SEMANTIC_CACHE_ENABLED=true` on Groq (no embeddings).
+* Limits: tested against a local fake Groq server, **not** against api.groq.com (no access from the build sandbox).
+  Streaming is not supported (same as before). A reasoning model can spend a small `max_tokens` on hidden reasoning and
+  return an empty answer with `finish_reason: "length"`; callers should leave `max_tokens` unset or generous.
+  The Groq free tier is rate limited per model and its limits change; the gateway turns Groq's `429` into `503` + `Retry-After`.

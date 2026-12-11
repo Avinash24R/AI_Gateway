@@ -98,9 +98,14 @@ async fn main() {
         .await
         .expect("failed to apply migrations");
 
-    let ollama_base_url = get_optional_env("OLLAMA_BASE_URL", "http://localhost:11434");
-    let state = AppState::try_new(ollama_base_url, pool, settings)
+    let provider = services::upstream::provider_from_env()
         .unwrap_or_else(|message| panic!("invalid configuration: {message}"));
+    let state = AppState::try_new(
+        services::upstream::base_url_from_env(provider),
+        pool,
+        settings,
+    )
+    .unwrap_or_else(|message| panic!("invalid configuration: {message}"));
 
     println!(
         "router: small={} large={} baseline={} | cache_policy={} | semantic_cache={} | token_budget={} | batch_workers={}",
@@ -121,7 +126,8 @@ async fn main() {
     );
 
     println!(
-        "model server: {} | api_key={}",
+        "model server ({}): {} | api_key={}",
+        state.provider.name(),
         state.base_url,
         if state.upstream_uses_key {
             "set"

@@ -31,8 +31,13 @@ services:
     environment:
       DATABASE_URL: postgres://rust_ai:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/rust_ai
       REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env (openssl rand -hex 24)}@redis:6379/0
-      # Ollama Cloud by default; the gateway refuses https://ollama.com without a key.
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-https://ollama.com}
+      # Groq by default; the gateway refuses to start with provider=groq and no key.
+      LLM_PROVIDER: ${LLM_PROVIDER:-groq}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      # Legacy names, used only when LLM_PROVIDER=ollama.
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
       OLLAMA_API_KEY: ${OLLAMA_API_KEY:-}
       GATEWAY_API_KEYS: ${GATEWAY_API_KEYS:?set GATEWAY_API_KEYS}
       GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:-}
@@ -41,17 +46,17 @@ services:
       RATE_LIMIT_REFILL_PER_SECOND: ${RATE_LIMIT_REFILL_PER_SECOND:-0.5}
       CACHE_ENABLED: "true"
       CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-600}
-      ROUTER_SMALL_MODEL: ${ROUTER_SMALL_MODEL:-gpt-oss:20b}
-      ROUTER_LARGE_MODEL: ${ROUTER_LARGE_MODEL:-gpt-oss:120b}
-      BASELINE_MODEL: ${BASELINE_MODEL:-gpt-oss:120b}
-      MODEL_PRICING: ${MODEL_PRICING:-gpt-oss:20b=0.07/0.30,gpt-oss:120b=0.15/0.60}
+      ROUTER_SMALL_MODEL: ${ROUTER_SMALL_MODEL:-openai/gpt-oss-20b}
+      ROUTER_LARGE_MODEL: ${ROUTER_LARGE_MODEL:-openai/gpt-oss-120b}
+      BASELINE_MODEL: ${BASELINE_MODEL:-openai/gpt-oss-120b}
+      MODEL_PRICING: ${MODEL_PRICING:-openai/gpt-oss-20b=0.075/0.30,openai/gpt-oss-120b=0.15/0.60}
       DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-200000}
       SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-false}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-minilm}
       BATCH_WORKERS: ${BATCH_WORKERS:-1}
       # Production must pick its cache policy on purpose; tirac is the default here.
       APP_ENV: production
-      MAX_INFLIGHT_INFERENCES: ${MAX_INFLIGHT_INFERENCES:-1}
+      MAX_INFLIGHT_INFERENCES: ${MAX_INFLIGHT_INFERENCES:-2}
       INFERENCE_QUEUE_TIMEOUT_MS: ${INFERENCE_QUEUE_TIMEOUT_MS:-10000}
       AUTH_FAIL_LIMIT_PER_MINUTE: ${AUTH_FAIL_LIMIT_PER_MINUTE:-20}
       BATCH_RETENTION_DAYS: ${BATCH_RETENTION_DAYS:-7}

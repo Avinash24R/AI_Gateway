@@ -568,7 +568,7 @@ async fn run_completion_inner(
     }
 
     // 6. Upstream call, escalating from the small model when it is unavailable.
-    let url = format!("{}/api/chat", state.base_url);
+    let url = state.chat_url();
     let completion_id = format!("chat.completion-{}", Uuid::new_v4());
 
     let slot = match acquire_inference_slot(state, origin).await {

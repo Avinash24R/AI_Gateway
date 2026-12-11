@@ -14,9 +14,89 @@ use reqwest::{
 
 const MAX_KEY_LEN: usize = 512;
 
+/// Which kind of model server the gateway talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    /// Ollama's native API (`/api/chat`): local server or Ollama Cloud.
+    Ollama,
+    /// Groq's OpenAI-compatible API (`/openai/v1/chat/completions`).
+    Groq,
+}
+
+impl Provider {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "ollama" => Ok(Self::Ollama),
+            "groq" => Ok(Self::Groq),
+            _ => Err("LLM_PROVIDER must be \"groq\" or \"ollama\"".to_string()),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::Groq => "groq",
+        }
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Self::Ollama => "http://localhost:11434",
+            Self::Groq => "https://api.groq.com",
+        }
+    }
+
+    /// Path of the chat endpoint, appended to the base URL.
+    pub fn chat_path(self) -> &'static str {
+        match self {
+            Self::Ollama => "/api/chat",
+            Self::Groq => "/openai/v1/chat/completions",
+        }
+    }
+
+    /// Groq has no embeddings endpoint, so the semantic cache cannot use it.
+    pub fn supports_embeddings(self) -> bool {
+        matches!(self, Self::Ollama)
+    }
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    // get_optional_env also loads a local .env file when one exists.
+    let value = crate::config::get_optional_env(name, "");
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+/// Provider from `LLM_PROVIDER` (default `ollama`, so old setups keep working).
+pub fn provider_from_env() -> Result<Provider, String> {
+    Provider::parse(&env_nonempty("LLM_PROVIDER").unwrap_or_default())
+}
+
+/// Base URL: `LLM_BASE_URL`, else (Ollama only) the legacy `OLLAMA_BASE_URL`,
+/// else the provider's default. Empty values count as unset.
+pub fn base_url_from_env(provider: Provider) -> String {
+    env_nonempty("LLM_BASE_URL")
+        .or_else(|| {
+            (provider == Provider::Ollama)
+                .then(|| env_nonempty("OLLAMA_BASE_URL"))
+                .flatten()
+        })
+        .unwrap_or_else(|| provider.default_base_url().to_string())
+}
+
+/// API key: `LLM_API_KEY`, else the provider's own variable
+/// (`GROQ_API_KEY` or the legacy `OLLAMA_API_KEY`).
+pub fn api_key_from_env(provider: Provider) -> Option<String> {
+    env_nonempty("LLM_API_KEY").or_else(|| match provider {
+        Provider::Groq => env_nonempty("GROQ_API_KEY"),
+        Provider::Ollama => env_nonempty("OLLAMA_API_KEY"),
+    })
+}
+
 /// Validated, normalised upstream settings.
 #[derive(Clone)]
 pub struct UpstreamConfig {
+    pub provider: Provider,
     pub base_url: String,
     api_key: Option<String>,
 }
@@ -24,6 +104,7 @@ pub struct UpstreamConfig {
 impl std::fmt::Debug for UpstreamConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpstreamConfig")
+            .field("provider", &self.provider.name())
             .field("base_url", &self.base_url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -52,47 +133,79 @@ fn is_loopback(host: &str) -> bool {
     host == "localhost" || host == "::1" || host == "127.0.0.1" || host.starts_with("127.")
 }
 
-fn is_ollama_cloud(host: &str) -> bool {
-    host == "ollama.com" || host.ends_with(".ollama.com")
+fn is_hosted_service(host: &str) -> bool {
+    ["ollama.com", "groq.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 impl UpstreamConfig {
-    /// Validates the URL and key. Error messages never contain the key.
+    /// Ollama (local or cloud). Kept for callers and tests that predate providers.
     pub fn new(base_url: &str, api_key: Option<&str>) -> Result<Self, String> {
+        Self::with_provider(Provider::Ollama, base_url, api_key)
+    }
+
+    /// Validates the URL and key. Error messages never contain the key.
+    pub fn with_provider(
+        provider: Provider,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Self, String> {
         let base_url = base_url.trim().trim_end_matches('/').to_string();
         let (scheme, host) = scheme_and_host(&base_url).ok_or_else(|| {
             "OLLAMA_BASE_URL must look like http(s)://host[:port] with no credentials inside"
                 .to_string()
         })?;
         if scheme != "http" && scheme != "https" {
-            return Err("OLLAMA_BASE_URL must start with http:// or https://".to_string());
+            return Err("LLM_BASE_URL must start with http:// or https://".to_string());
         }
 
         let api_key = api_key.map(str::trim).filter(|k| !k.is_empty());
         if let Some(key) = api_key {
             if key.len() > MAX_KEY_LEN || !key.bytes().all(|b| b.is_ascii_graphic()) {
                 return Err(
-                    "OLLAMA_API_KEY must be printable ASCII without spaces (check for a stray quote or newline)"
+                    "the API key must be printable ASCII without spaces (check for a stray quote or newline)"
                         .to_string(),
                 );
             }
             if scheme == "http" && !is_loopback(&host) {
                 return Err(
-                    "OLLAMA_API_KEY would be sent in clear text: use an https:// OLLAMA_BASE_URL (loopback http is allowed)"
+                    "the API key would be sent in clear text: use an https:// LLM_BASE_URL (loopback http is allowed)"
                         .to_string(),
                 );
             }
-        } else if is_ollama_cloud(&host) {
-            return Err(
-                "OLLAMA_BASE_URL points at Ollama Cloud, which requires OLLAMA_API_KEY (create one at ollama.com/settings/keys)"
-                    .to_string(),
-            );
+        } else if is_hosted_service(&host) || provider == Provider::Groq {
+            return Err(match provider {
+                Provider::Groq => {
+                    "LLM_PROVIDER=groq requires an API key: set GROQ_API_KEY (create one at console.groq.com/keys)"
+                }
+                Provider::Ollama => {
+                    "LLM_BASE_URL points at Ollama Cloud, which requires OLLAMA_API_KEY (create one at ollama.com/settings/keys)"
+                }
+            }
+            .to_string());
         }
 
         Ok(Self {
+            provider,
             base_url,
             api_key: api_key.map(str::to_string),
         })
+    }
+
+    /// Full chat endpoint URL for this provider.
+    pub fn chat_url(&self) -> String {
+        format!("{}{}", self.base_url, self.provider.chat_path())
+    }
+
+    /// Reads provider, URL and key from the environment (see `*_from_env`).
+    pub fn from_env() -> Result<Self, String> {
+        let provider = provider_from_env()?;
+        Self::with_provider(
+            provider,
+            &base_url_from_env(provider),
+            api_key_from_env(provider).as_deref(),
+        )
     }
 
     pub fn uses_api_key(&self) -> bool {
@@ -190,8 +303,61 @@ mod tests {
             scheme_and_host("https://API.Ollama.com:443/x").unwrap().1,
             "api.ollama.com"
         );
-        assert!(is_ollama_cloud("api.ollama.com"));
-        assert!(!is_ollama_cloud("notollama.com"));
+        assert!(is_hosted_service("api.ollama.com") && is_hosted_service("api.groq.com"));
+        assert!(!is_hosted_service("notollama.com") && !is_hosted_service("notgroq.com"));
         assert!(is_loopback("127.0.0.1") && is_loopback("localhost") && !is_loopback("10.0.0.1"));
+    }
+
+    #[test]
+    fn provider_parsing_and_paths() {
+        assert_eq!(Provider::parse("").unwrap(), Provider::Ollama);
+        assert_eq!(Provider::parse(" Groq ").unwrap(), Provider::Groq);
+        assert!(Provider::parse("openai").is_err());
+        assert_eq!(Provider::Ollama.chat_path(), "/api/chat");
+        assert_eq!(Provider::Groq.chat_path(), "/openai/v1/chat/completions");
+        assert!(Provider::Ollama.supports_embeddings());
+        assert!(!Provider::Groq.supports_embeddings());
+    }
+
+    #[test]
+    fn groq_requires_a_key_and_https() {
+        let err = UpstreamConfig::with_provider(Provider::Groq, "https://api.groq.com", None)
+            .unwrap_err();
+        assert!(err.contains("GROQ_API_KEY"));
+        // Even a custom URL needs a key when the provider is Groq.
+        assert!(
+            UpstreamConfig::with_provider(Provider::Groq, "https://proxy.example.net", None)
+                .is_err()
+        );
+        let err = UpstreamConfig::with_provider(
+            Provider::Groq,
+            "http://203.0.113.5",
+            Some("gsk_abcdef123456"),
+        )
+        .unwrap_err();
+        assert!(err.contains("clear text") && !err.contains("gsk_"));
+        let ok = UpstreamConfig::with_provider(
+            Provider::Groq,
+            "https://api.groq.com/",
+            Some("gsk_abcdef123456"),
+        )
+        .unwrap();
+        assert_eq!(
+            ok.chat_url(),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert!(
+            ok.headers()
+                .unwrap()
+                .get(AUTHORIZATION)
+                .unwrap()
+                .is_sensitive()
+        );
+    }
+
+    #[test]
+    fn ollama_chat_url_is_unchanged() {
+        let c = UpstreamConfig::new("http://localhost:11434", None).unwrap();
+        assert_eq!(c.chat_url(), "http://localhost:11434/api/chat");
     }
 }

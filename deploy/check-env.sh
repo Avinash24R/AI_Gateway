@@ -57,23 +57,36 @@ else
   [ "$okk" = 1 ] && ok "GATEWAY_API_KEYS has ${#parts[@]} client(s)"
 fi
 
-# Model server
-url="$(get OLLAMA_BASE_URL)"; url="${url:-https://ollama.com}"
-okey="$(get OLLAMA_API_KEY)"
-case "$url" in
-  https://ollama.com*|https://*.ollama.com*)
-    if [ -z "$okey" ] || placeholder "$okey"; then
-      bad "OLLAMA_BASE_URL is Ollama Cloud but OLLAMA_API_KEY is empty/placeholder (create one at https://ollama.com/settings/keys)"
-    else ok "Ollama Cloud URL with an API key"; fi;;
-  http://ollama:*)
-    ok "bundled Ollama container: start with --profile with-ollama and pull the models"
-    [ -n "$okey" ] && bad "OLLAMA_API_KEY is set but the URL is plain http (the gateway refuses to send a key that way); empty it";;
-  http://*)
-    [ -n "$okey" ] && bad "OLLAMA_API_KEY with a plain http:// URL is refused (key would travel in clear text): use https://"
-    ok "custom model server $url";;
-  *) bad "OLLAMA_BASE_URL must start with http:// or https://";;
+# Model provider
+prov="$(get LLM_PROVIDER)"; prov="${prov:-groq}"
+llmkey="$(get LLM_API_KEY)"
+case "$prov" in
+  groq)
+    gkey="${llmkey:-$(get GROQ_API_KEY)}"
+    if [ -z "$gkey" ] || placeholder "$gkey"; then
+      bad "LLM_PROVIDER=groq but GROQ_API_KEY is empty/placeholder (create one at https://console.groq.com/keys)"
+    else ok "Groq with an API key"; fi
+    case "$gkey" in *\"*|*\'*|*" "*) bad "the Groq API key has quotes or spaces: paste the bare key";; esac
+    [ -n "$(get LLM_BASE_URL)" ] && case "$(get LLM_BASE_URL)" in https://*) ;; *) bad "LLM_BASE_URL must start with https:// when a key is used";; esac
+    [ "$(get SEMANTIC_CACHE_ENABLED)" = true ] && bad "SEMANTIC_CACHE_ENABLED=true is refused with Groq (no embeddings endpoint): set it to false";;
+  ollama)
+    url="$(get LLM_BASE_URL)"; [ -z "$url" ] && url="$(get OLLAMA_BASE_URL)"; url="${url:-https://ollama.com}"
+    okey="${llmkey:-$(get OLLAMA_API_KEY)}"
+    case "$url" in
+      https://ollama.com*|https://*.ollama.com*)
+        if [ -z "$okey" ] || placeholder "$okey"; then
+          bad "Ollama Cloud URL but no API key (create one at https://ollama.com/settings/keys)"
+        else ok "Ollama Cloud URL with an API key"; fi;;
+      http://ollama:*)
+        ok "bundled Ollama container: start with --profile with-ollama and pull the models"
+        [ -n "$okey" ] && bad "an API key is set but the URL is plain http (the gateway refuses to send a key that way); empty it";;
+      http://*)
+        [ -n "$okey" ] && bad "an API key with a plain http:// URL is refused (key would travel in clear text): use https://"
+        ok "custom model server $url";;
+      *) bad "the Ollama base URL must start with http:// or https://";;
+    esac;;
+  *) bad "LLM_PROVIDER must be groq or ollama (got '$prov')";;
 esac
-case "$okey" in *\"*|*\'*|*" "*) bad "OLLAMA_API_KEY has quotes or spaces: paste the bare key";; esac
 
 # Cache policy
 pol="$(get CACHE_POLICY)"; pol="${pol:-tirac}"

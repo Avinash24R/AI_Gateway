@@ -1,6 +1,6 @@
 # AI Gateway
 
-A Rust (Axum) gateway that sits between applications and LLM servers (Ollama today)
+A Rust (Axum) gateway that sits between applications and LLM servers (Groq or Ollama)
 and **cuts inference cost**: it avoids model calls it doesn't need, sends the
 easy ones to a small model, caps spend per client, and moves bulk work off the
 interactive path.
@@ -9,7 +9,7 @@ interactive path.
 client ─▶ auth ─▶ rate limit ─▶ ┌───────────────────────────────────────────────┐
                                 │ 1 route model   (auto → small | large)        │
                                 │ 2 exact cache   (Redis)                       │
-                                │ 3 semantic cache(embeddings, identifier guard)│ ─▶ Ollama
+                                │ 3 semantic cache(embeddings, identifier guard)│ ─▶ Groq / Ollama
                                 │ 4 daily token budget                          │
                                 │ 5 single-flight (collapse identical in-flight)│
                                 └───────────────────────────────────────────────┘

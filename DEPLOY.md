@@ -3,26 +3,36 @@
 Goal: a public URL like `https://gateway.<your-domain>/health` that anyone can reach, with chat/batch/usage
 endpoints protected by API keys, HTTPS certificates handled automatically, and Postgres/Redis never exposed.
 
-## Which model server? (this guide's default: Ollama Cloud)
+## Which model provider? (this guide's default: Groq)
 
-The default setup uses **Ollama Cloud**: the models run on ollama.com, so the VM needs no GPU, no model downloads
-and little RAM; a 1 GB micro VM is enough. You only need an API key.
+The default setup uses **Groq**: the models run on Groq's servers, so the VM needs no GPU, no model downloads and
+little RAM; a 1 GB micro VM is enough. Groq has a free tier (no credit card when this was written) with per-model
+limits. You only need an API key.
 
-1. Sign in at https://ollama.com/signin and create a key at https://ollama.com/settings/keys.
-2. Put it in `deploy/.env` as `OLLAMA_API_KEY=...` (step 6). The gateway sends it as `Authorization: Bearer <key>`
-   and only over `https://`. It is never logged, never returned to callers and never put in a cache key.
-3. Check which model names your key can use (direct-API names have **no** `-cloud` suffix):
-   `curl -H "Authorization: Bearer $OLLAMA_API_KEY" https://ollama.com/api/tags`
-4. Match `MAX_INFLIGHT_INFERENCES` to your plan's concurrent-request limit (Free 1, Pro 3, Max 10 when this was
-   written; check ollama.com/pricing). Requests beyond it wait briefly, then get `503` + `Retry-After` instead of
-   hitting the provider's limit. If the provider itself answers `429`, the gateway passes that on as `503` + `Retry-After`.
+1. Create a key at https://console.groq.com/keys.
+2. Put it in `deploy/.env` as `GROQ_API_KEY=...` and keep `LLM_PROVIDER=groq` (step 6). The gateway sends it as
+   `Authorization: Bearer <key>`, only over `https://`. It is never logged, never returned to callers and never put
+   in a cache key. The gateway refuses to start with `LLM_PROVIDER=groq` and no key.
+3. The three models set up in `.env.prod.example`: `openai/gpt-oss-20b` (small, the default), `openai/gpt-oss-120b`
+   (large, for long or complex prompts) and `qwen/qwen3.8-27b` (a third model callers select by name). List what
+   your key can use: `curl -H "Authorization: Bearer $GROQ_API_KEY" https://api.groq.com/openai/v1/models`.
+   Model lists and free limits change; Groq announced the shutdown of `llama-3.1-8b-instant` and
+   `llama-3.3-70b-versatile` for 2026-08-16, so avoid them.
+4. **Free-tier limits are per model** (gpt-oss: about 30 requests/min, 1,000/day, 8,000 tokens/min and 200,000
+   tokens/day when this was written; see https://console.groq.com/settings/limits). When one is hit Groq answers
+   `429` and the gateway passes it on as `503` + `Retry-After`. The gateway's own rate limit
+   (`RATE_LIMIT_CAPACITY`, `RATE_LIMIT_REFILL_PER_SECOND`), `DAILY_TOKEN_BUDGET`, caching and routing all help you
+   stay inside them. `MAX_INFLIGHT_INFERENCES=2` keeps bursts small.
+5. **No semantic cache on Groq** (it has no embeddings endpoint): keep `SEMANTIC_CACHE_ENABLED=false`; the gateway
+   refuses to start otherwise. The exact cache and TIRAC safe caching work normally.
 
-**Privacy note:** with a cloud model server, prompts leave your VM and go to ollama.com. Read Ollama's current
-data-handling terms before sending customer data, and do not send anything you may not share with a third party.
-The gateway's cache, key and retention protections apply to your side only.
+**Privacy note:** with a hosted provider, prompts leave your VM and go to Groq. Read Groq's current data terms
+before sending customer data, and do not send anything you may not share with a third party. The gateway's cache,
+key and retention protections apply to your side only.
 
-Prefer to keep prompts on your own machine? Skip the key, set `OLLAMA_BASE_URL=http://ollama:11434`, start with
-`--profile with-ollama`, and follow the local-model parts below (sections 0 and 6).
+Prefer to keep prompts on your own machine? Set `LLM_PROVIDER=ollama`, `LLM_BASE_URL=http://ollama:11434`, leave
+the keys empty, start with `--profile with-ollama`, and follow the local-model parts below (sections 0 and 6).
+The old `OLLAMA_BASE_URL` / `OLLAMA_API_KEY` names still work with `LLM_PROVIDER=ollama` (Ollama Cloud too).
 
 ## 0. Check what "free" gives you today
 
@@ -127,7 +137,8 @@ Wait until `ping <name>` shows the VM's IP.
 git clone https://github.com/Avinash24R/AI_Gateway.git && cd AI_Gateway/deploy
 cp .env.prod.example .env
 nano .env        # set DOMAIN, POSTGRES_PASSWORD, GATEWAY_API_KEYS, GATEWAY_ADMIN_KEY,
-                 # CACHE_KEY_HMAC_SECRET, OLLAMA_API_KEY, models
+                 # CACHE_KEY_HMAC_SECRET, GROQ_API_KEY, models
+./check-env.sh   # pre-flight: tells you exactly what is wrong before you start anything
 ```
 
 **Safe caching (TIRAC) is on by default in production.** `deploy/docker-compose.prod.yml` sets
@@ -157,17 +168,17 @@ than 16 characters or contains `change-me` / `replace-with`, so the example valu
 (`docker compose logs gateway` shows the reason). `.env` is git-ignored; never commit it.
 
 ```bash
-# Ollama Cloud (default): nothing to download
+# Groq (default): nothing to download
 docker compose -f docker-compose.prod.yml up -d
-docker compose -f docker-compose.prod.yml logs gateway | grep "model server"   # expect: api_key=set
+docker compose -f docker-compose.prod.yml logs gateway | grep "model server"   # expect: model server (groq): https://api.groq.com | api_key=set
 
-# --- Only if you self-host models instead (OLLAMA_BASE_URL=http://ollama:11434, OLLAMA_API_KEY empty) ---
+# --- Only if you self-host models instead (LLM_PROVIDER=ollama, LLM_BASE_URL=http://ollama:11434, keys empty) ---
 docker compose -f docker-compose.prod.yml --profile with-ollama up -d
 docker compose -f docker-compose.prod.yml exec ollama ollama pull qwen2.5:0.5b
 docker compose -f docker-compose.prod.yml exec ollama ollama pull qwen2.5:1.5b
 # and set ROUTER_SMALL_MODEL / ROUTER_LARGE_MODEL / MODEL_PRICING to those names
 
-# Semantic cache is off by default. It needs an embedding model; with Ollama Cloud only enable it after
+# Semantic cache is off by default. It needs an embedding model (Ollama only; Groq has none). With Ollama Cloud only enable it after
 # confirming your key can call /api/embed (it may not), otherwise leave SEMANTIC_CACHE_ENABLED=false.
 ```
 
@@ -259,15 +270,18 @@ Redis outage only disables caching (requests still reach the model).
 | `curl` to the hostname times out | Port 80/443 open in only one of the two firewalls. Check the VCN security list **and** the VM's iptables (step 3) |
 | Browser says certificate error, `logs caddy` shows ACME failures | DNS doesn't point at the VM yet, or port 80 is blocked (Let's Encrypt needs it). Fix DNS/firewall, then `docker compose restart caddy` |
 | `502` from the public URL | Proxy is up, gateway isn't: `docker compose ps`, `docker compose logs gateway` |
+| `up -d` says `gateway ... is unhealthy` / Caddy `not started` | The gateway exited at start-up. **Run `cd deploy && ./check-env.sh`** (names every bad value in `.env`), then read the reason: `docker compose -f docker-compose.prod.yml logs --tail 30 gateway` (look for `invalid configuration:` or `panicked`). Caddy only starts after the gateway is healthy |
 | Gateway restarts in a loop, log says "API key ... placeholder or shorter than 16" | You left an example secret in `.env`. Generate real ones with `openssl rand -hex 32` |
 | `exec format error` in `docker compose logs` | Image architecture doesn't match the VM. The workflow publishes amd64 + arm64; make sure it finished and pull again |
 | `pull access denied` / `unauthorized` for the image | GHCR package is still private: make it public, or `docker login ghcr.io` |
-| Chat returns `404 model_unavailable` | Cloud: the model name is wrong for your key (no `-cloud` suffix; list with `/api/tags`). Self-hosted: `docker compose exec ollama ollama pull <model>` for both router models |
-| Chat returns `502`, log says "model server rejected the gateway's credentials" | `OLLAMA_API_KEY` is wrong, revoked or expired. Create a new key at ollama.com/settings/keys, update `.env`, `docker compose up -d` |
-| Gateway exits: "requires OLLAMA_API_KEY" | `OLLAMA_BASE_URL` is ollama.com but the key is empty |
+| Chat returns `404 model_unavailable` | The model name is wrong for your provider. Groq: list valid ids with `/openai/v1/models` (names look like `openai/gpt-oss-20b`). Self-hosted Ollama: `docker compose exec ollama ollama pull <model>` |
+| Chat returns `502`, log says "model server rejected the gateway's credentials" | The provider API key is wrong, revoked or expired. Create a new one (console.groq.com/keys), update `.env`, `docker compose up -d` |
+| Chat returns `502`, log says "model server returned 402" | The provider account has no credits or plan |
+| Gateway exits: "LLM_PROVIDER=groq requires an API key" | `GROQ_API_KEY` is empty in `.env` |
+| Gateway exits: "SEMANTIC_CACHE_ENABLED=true needs an embeddings endpoint" | Groq has no embeddings: set `SEMANTIC_CACHE_ENABLED=false` |
 | Gateway exits: "would be sent in clear text" | You set a key with an `http://` URL to a remote host. Use `https://` |
-| Many `503 overloaded` during bursts with Ollama Cloud | Your plan's concurrent-request limit is reached. Set `MAX_INFLIGHT_INFERENCES` to it, raise `INFERENCE_QUEUE_TIMEOUT_MS`, or upgrade the plan |
-| Chat returns `502/504` | Gateway can't reach the model server: check `OLLAMA_BASE_URL`; first request after idle can be slow while the model loads |
+| Many `503 overloaded` / `Retry-After` during bursts | Groq's per-model free limit was hit (or all `MAX_INFLIGHT_INFERENCES` slots are busy). Retry later, spread traffic across models, raise the queue timeout, or move to a paid plan |
+| Chat returns `502/504` | The provider call failed: run `docker compose logs --tail 20 gateway` (the reason is logged: status code or connection error); first request after idle can be slow while the model loads |
 | `429 rate_limited` | Per-client burst limit (30 requests, refilling 0.5/s by default). Adjust `RATE_LIMIT_*` |
 | `429 budget_exceeded` | Daily token budget used up; resets at 00:00 UTC. Cache hits still work |
 | Gateway exits at start: `requires CACHE_POLICY`, `CACHE_KEY_HMAC_SECRET must be at least 16...`, `PENDING_LOCK_TTL_SECONDS ... must be at least 125` | Deliberate guard rails (step 6). Set the named variable; do not weaken them |
@@ -288,7 +302,7 @@ test run on an empty database (157 tests), the smoke test, graceful shutdown, th
 creating, using and revoking a database key through the real stack.
 
 **Not** verifiable without your accounts and machines, so expect to confirm them on the first run: pulling the
-published image, the arm64 build, certificate issuance, Oracle's console/firewall steps, and Ollama Cloud calls with a real key (the gateway's key handling is tested against a mock, not against ollama.com), Ollama model downloads.
+published image, the arm64 build, certificate issuance, Oracle's console/firewall steps, and real Groq calls (the Groq support is tested against a fake server only) and Ollama Cloud calls with a real key (the gateway's key handling is tested against a mock, not against ollama.com), Ollama model downloads.
 
 ## Sources
 

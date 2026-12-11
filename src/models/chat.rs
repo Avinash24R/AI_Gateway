@@ -84,6 +84,82 @@ pub struct Usage {
     pub total_tokens: u32,
 }
 
+/// Request body for OpenAI-compatible servers such as Groq.
+#[derive(Serialize)]
+pub struct OpenAiChatRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [ChatMessageRequest],
+    pub stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+}
+
+impl<'a> OpenAiChatRequest<'a> {
+    /// Translates the gateway's internal request (Ollama-shaped) to OpenAI shape.
+    pub fn from_internal(request: &'a OllamaChatRequest<'a>) -> Self {
+        Self {
+            model: request.model,
+            messages: request.messages,
+            stream: false,
+            max_tokens: request.options.as_ref().and_then(|o| o.num_predict),
+            temperature: request.options.as_ref().and_then(|o| o.temperature),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAiChatResponse {
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub choices: Vec<OpenAiChoice>,
+    pub usage: Option<OpenAiUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAiChoice {
+    pub message: OpenAiMessage,
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAiMessage {
+    #[serde(default)]
+    pub role: String,
+    /// Can be null when a reasoning model spends its whole token cap thinking.
+    pub content: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OpenAiUsage {
+    pub prompt_tokens: Option<u32>,
+    pub completion_tokens: Option<u32>,
+}
+
+impl OpenAiChatResponse {
+    /// Converts to the internal shape the rest of the gateway uses.
+    pub fn into_internal(self) -> Option<OllamaChatResponse> {
+        let choice = self.choices.into_iter().next()?;
+        Some(OllamaChatResponse {
+            model: self.model,
+            message: OllamaMessage {
+                role: if choice.message.role.is_empty() {
+                    "assistant".to_string()
+                } else {
+                    choice.message.role
+                },
+                content: choice.message.content.unwrap_or_default(),
+            },
+            done: true,
+            prompt_eval_count: self.usage.as_ref().and_then(|u| u.prompt_tokens),
+            eval_count: self.usage.as_ref().and_then(|u| u.completion_tokens),
+            done_reason: choice.finish_reason,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct OllamaChatResponse {
     pub model: String,
@@ -213,6 +289,50 @@ mod tests {
         bare.max_tokens = None;
         bare.temperature = None;
         assert!(OllamaOptions::from_request(&bare).is_none());
+    }
+
+    #[test]
+    fn openai_request_is_translated_from_the_internal_one() {
+        let request = valid_request();
+        let internal = OllamaChatRequest {
+            model: "openai/gpt-oss-20b",
+            messages: &request.messages,
+            stream: false,
+            options: OllamaOptions::from_request(&request),
+        };
+        let json = serde_json::to_value(OpenAiChatRequest::from_internal(&internal)).unwrap();
+        assert_eq!(json["model"], "openai/gpt-oss-20b");
+        assert_eq!(json["max_tokens"], 256);
+        assert_eq!(json["stream"], false);
+        assert_eq!(json["messages"][0]["role"], "user");
+        assert!(json.get("options").is_none() && json.get("num_predict").is_none());
+    }
+
+    #[test]
+    fn openai_response_converts_with_usage_and_null_content() {
+        let body = r#"{"id":"x","model":"openai/gpt-oss-20b","choices":[{"index":0,
+            "message":{"role":"assistant","content":"hi","reasoning":"thinking"},
+            "finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#;
+        let r: OpenAiChatResponse = serde_json::from_str(body).unwrap();
+        let i = r.into_internal().unwrap();
+        assert_eq!(i.message.content, "hi");
+        assert_eq!((i.prompt_eval_count, i.eval_count), (Some(7), Some(3)));
+        assert_eq!(i.done_reason.as_deref(), Some("stop"));
+
+        let cut = r#"{"model":"m","choices":[{"message":{"role":"assistant","content":null},"finish_reason":"length"}]}"#;
+        let i = serde_json::from_str::<OpenAiChatResponse>(cut)
+            .unwrap()
+            .into_internal()
+            .unwrap();
+        assert_eq!(i.message.content, "");
+        assert_eq!(i.prompt_eval_count, None);
+
+        assert!(
+            serde_json::from_str::<OpenAiChatResponse>(r#"{"choices":[]}"#)
+                .unwrap()
+                .into_internal()
+                .is_none()
+        );
     }
 
     #[test]
