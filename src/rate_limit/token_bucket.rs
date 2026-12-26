@@ -1,17 +1,11 @@
-use serde::{Deserialize, Serialize};
+use crate::rate_limit::redis::RateLimitDecision;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TokenBucket {
     pub capacity: u64,
     pub refill_per_second: f64,
     pub tokens: f64,
     pub last_refill_unix_ms: i64,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct RateLimitDecision {
-    pub allowed: bool,
-    pub retry_after_seconds: Option<u64>,
 }
 
 impl TokenBucket {
@@ -93,25 +87,6 @@ impl TokenBucket {
 
         self.tokens = (self.tokens + refill_amount).min(self.capacity as f64);
         self.last_refill_unix_ms = now_ms;
-    }
-
-    pub fn to_redis_value(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            format!(
-                "{{\"capacity\":{},\"refill_per_second\":{},\"tokens\":{},\"last_refill_unix_ms\":{}}}",
-                self.capacity,
-                self.refill_per_second,
-                self.tokens,
-                self.last_refill_unix_ms
-            )
-        })
-    }
-
-    pub fn from_redis_value(raw: &str, capacity: u64, refill_per_second: f64) -> Self {
-        match serde_json::from_str::<TokenBucket>(raw) {
-            Ok(bucket) => bucket,
-            Err(_) => Self::new(capacity, refill_per_second),
-        }
     }
 }
 

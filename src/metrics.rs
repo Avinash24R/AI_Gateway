@@ -45,6 +45,7 @@ impl Histogram {
             .fetch_add(elapsed.as_micros() as u64, Relaxed);
     }
 
+    #[allow(dead_code)]
     pub fn count(&self) -> u64 {
         self.count.load(Relaxed)
     }
@@ -136,6 +137,7 @@ impl Metrics {
         }
     }
 
+    #[allow(dead_code)]
     pub fn labelled_value(&self, family: &'static str, label: &str) -> u64 {
         self.labelled
             .lock()

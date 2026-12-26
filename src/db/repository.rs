@@ -51,6 +51,7 @@ impl Default for NewChatRequest {
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
+#[cfg(test)]
 pub struct ChatRequestRow {
     pub id: Uuid,
     pub request_id: Uuid,
@@ -196,6 +197,7 @@ mod tests {
         .expect("failed to fetch saved request");
 
         assert_eq!(row.request_id, request.request_id);
+        assert_ne!(row.id, uuid::Uuid::nil());
         assert_eq!(row.completion_id.as_deref(), Some("chatcmpl-test"));
         assert_eq!(row.model, "llama3.2");
         assert_eq!(row.status, "success");

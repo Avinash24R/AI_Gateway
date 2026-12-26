@@ -115,10 +115,10 @@ pub fn validate_vector(
     if vector.is_empty() {
         return Err("embedding is empty");
     }
-    if let Some(expected) = expected_dimensions {
-        if vector.len() != expected {
-            return Err("embedding has the wrong number of dimensions");
-        }
+    if let Some(expected) = expected_dimensions
+        && vector.len() != expected
+    {
+        return Err("embedding has the wrong number of dimensions");
     }
     if vector.iter().any(|v| !v.is_finite()) {
         return Err("embedding contains non-finite values");

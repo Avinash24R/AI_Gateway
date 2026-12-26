@@ -47,7 +47,7 @@ pub struct OllamaOptions {
 
 impl OllamaOptions {
     pub fn from_request(request: &ChatCompletionRequest) -> Option<Self> {
-        (request.max_tokens.is_some() || request.temperature.is_some()).then(|| Self {
+        (request.max_tokens.is_some() || request.temperature.is_some()).then_some(Self {
             num_predict: request.max_tokens,
             temperature: request.temperature,
         })
@@ -194,16 +194,16 @@ impl ChatCompletionRequest {
             }
         }
 
-        if let Some(max_tokens) = self.max_tokens {
-            if !(1..=2048).contains(&max_tokens) {
-                return Err("max_tokens must be between 1 to 2048");
-            }
+        if let Some(max_tokens) = self.max_tokens
+            && !(1..=2048).contains(&max_tokens)
+        {
+            return Err("max_tokens must be between 1 to 2048");
         }
 
-        if let Some(temp) = self.temperature {
-            if !temp.is_finite() || !(0.0..=2.0).contains(&temp) {
-                return Err("temperature must be between 0.0 and 2.0");
-            }
+        if let Some(temp) = self.temperature
+            && (!temp.is_finite() || !(0.0..=2.0).contains(&temp))
+        {
+            return Err("temperature must be between 0.0 and 2.0");
         }
 
         Ok(())

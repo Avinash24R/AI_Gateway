@@ -1,20 +1,24 @@
-//! The request pipeline shared by the interactive API and the batch worker.
+//! The request pipeline shared by the live API and the batch worker.
 //!
 //! Order of work (cheapest first, so most traffic never reaches a model):
 //! 1. route the model (`auto` -> small/large)
 //! 2. exact cache  3. semantic cache  4. daily token budget
 //! 5. single-flight lock so identical concurrent requests share one call
 //! 6. upstream call (escalating small -> large if the small model is missing)
-//! 7. store in caches, record budget usage, persist metadata and cost
+//! 7. store caches, record budget usage, persist cost and request metadata
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
     budget::BudgetStatus,
     cache::{
-        build_cache_key,
+        Flight, build_cache_key,
         policy::{CacheContext, CachePolicy, Eligibility},
         semantic,
     },
@@ -25,10 +29,16 @@ use crate::{
         OllamaChatResponse, OllamaOptions, Usage,
     },
     router::RouteDecision,
-    services::ollama::{
-        AppState, RetryOutcome, call_ollama_with_retry, fresh_cache_hit, should_cache_response,
+    services::{
+        drain::Drain,
+        ollama::{
+            AppState, RetryOutcome, call_ollama_with_retry, fresh_cache_hit, should_cache_response,
+        },
     },
 };
+
+const DB_WRITE_GRACE: Duration = Duration::from_secs(10);
+const FOLLOWER_WAIT: Duration = Duration::from_secs(125);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -81,10 +91,14 @@ impl CompletionOutcome {
     }
 }
 
-/// Collects the fields every persisted row shares.
-struct Recorder<'a> {
-    state: &'a AppState,
-    client_id: &'a str,
+/// Owns everything needed to persist metadata after the request task is gone.
+#[derive(Clone)]
+struct Recorder {
+    db: sqlx::PgPool,
+    pricing: crate::cost::PricingTable,
+    drain: Drain,
+    db_write_semaphore: Arc<tokio::sync::Semaphore>,
+    client_id: String,
     request_id: Uuid,
     requested_model: String,
     origin: Origin,
@@ -92,14 +106,14 @@ struct Recorder<'a> {
     eligibility: Option<&'static str>,
 }
 
-impl Recorder<'_> {
+impl Recorder {
     fn row(&self, status: &str, model: &str, route: &str) -> NewChatRequest {
         NewChatRequest {
             request_id: self.request_id,
             model: model.to_string(),
             status: status.to_string(),
             latency_ms: self.start.elapsed().as_millis() as i64,
-            client_id: self.client_id.to_string(),
+            client_id: self.client_id.clone(),
             requested_model: Some(self.requested_model.clone()),
             route: route.to_string(),
             origin: self.origin.as_str().to_string(),
@@ -109,21 +123,44 @@ impl Recorder<'_> {
     }
 
     async fn save(&self, row: NewChatRequest) {
-        let db_started = Instant::now();
-        let saved = ChatRepository::new(self.state.db.clone())
-            .save_request(row)
-            .await;
-        crate::metrics::global()
-            .db_write_duration
-            .observe(db_started.elapsed());
-        if let Err(err) = saved {
+        let request_id = self.request_id;
+        let db = self.db.clone();
+        let drain = self.drain.clone();
+        let semaphore = self.db_write_semaphore.clone();
+        let guard = drain.guard();
+        let (done, finished) = oneshot::channel();
+
+        tokio::spawn(async move {
+            let _guard = guard;
+            let started = Instant::now();
+            let result = match semaphore.acquire_owned().await {
+                Ok(_permit) => ChatRepository::new(db).save_request(row).await,
+                Err(_) => Err(sqlx::Error::Protocol(
+                    "database write semaphore closed".into(),
+                )),
+            };
             crate::metrics::global()
-                .db_write_errors
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            eprintln!(
-                "failed to persist chat request metadata for request_id={}: {err}",
-                self.request_id
-            );
+                .db_write_duration
+                .observe(started.elapsed());
+            match result {
+                Ok(()) => {}
+                Err(err) => {
+                    crate::metrics::global()
+                        .db_write_errors
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!(
+                        "failed to persist chat request metadata for request_id={request_id}: {err}"
+                    );
+                }
+            }
+            let _ = done.send(());
+        });
+
+        if tokio::time::timeout(DB_WRITE_GRACE, finished)
+            .await
+            .is_err()
+        {
+            eprintln!("database write continues in background for request_id={request_id}");
         }
     }
 
@@ -131,6 +168,29 @@ impl Recorder<'_> {
         let mut row = self.row("failed", model, route);
         row.completion_id = completion_id;
         row.error_code = Some(code.to_string());
+        self.save(row).await;
+    }
+
+    async fn billable_failure(
+        &self,
+        model: &str,
+        route: &str,
+        completion_id: String,
+        code: &str,
+        usage: &Usage,
+    ) {
+        let mut row = self.row("failed", model, route);
+        row.completion_id = Some(completion_id);
+        row.error_code = Some(code.to_string());
+        row.prompt_tokens = Some(usage.prompt_tokens as i32);
+        row.completion_tokens = Some(usage.completion_tokens as i32);
+        row.total_tokens = Some(usage.total_tokens as i32);
+        row.cost_usd = self
+            .pricing
+            .cost_usd(model, usage.prompt_tokens, usage.completion_tokens);
+        row.baseline_cost_usd = self
+            .pricing
+            .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
         self.save(row).await;
     }
 
@@ -144,7 +204,6 @@ impl Recorder<'_> {
         let response = fresh_cache_hit(cached);
         let usage = &response.usage;
         let baseline = self
-            .state
             .pricing
             .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
 
@@ -230,6 +289,7 @@ fn failure_code(outcome: &RetryOutcome) -> String {
     }
 }
 
+#[cfg(test)]
 pub async fn run_completion(
     state: &AppState,
     client_id: &str,
@@ -344,6 +404,65 @@ struct LockGuard {
     token: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+enum LeaderOutcome {
+    Failure {
+        code: String,
+        retry_after_seconds: Option<u64>,
+    },
+}
+
+impl LeaderOutcome {
+    fn from_kind(kind: &AppErrorKind) -> Self {
+        let (code, retry_after_seconds) = match kind {
+            AppErrorKind::UpstreamTimeout => ("upstream_timeout", None),
+            AppErrorKind::UpstreamFailure => ("upstream_failure", None),
+            AppErrorKind::RetryableConnectionFailure => ("retryable_connection_failure", None),
+            AppErrorKind::ModelUnavailable => ("model_unavailable", None),
+            AppErrorKind::CacheProcessingTimeout => ("cache_processing_timeout", Some(1)),
+            AppErrorKind::Overloaded {
+                retry_after_seconds,
+            } => ("overloaded", Some(*retry_after_seconds)),
+            AppErrorKind::BudgetExceeded {
+                retry_after_seconds,
+            } => ("budget_exceeded", Some(*retry_after_seconds)),
+            AppErrorKind::AuthThrottled {
+                retry_after_seconds,
+            } => ("too_many_auth_failures", Some(*retry_after_seconds)),
+            _ => (kind.public_code(), None),
+        };
+        Self::Failure {
+            code: code.to_string(),
+            retry_after_seconds,
+        }
+    }
+
+    fn into_kind(self) -> AppErrorKind {
+        let Self::Failure {
+            code,
+            retry_after_seconds,
+        } = self;
+        let retry_after_seconds = retry_after_seconds.unwrap_or(1);
+        match code.as_str() {
+            "upstream_timeout" => AppErrorKind::UpstreamTimeout,
+            "upstream_failure" => AppErrorKind::UpstreamFailure,
+            "retryable_connection_failure" => AppErrorKind::RetryableConnectionFailure,
+            "model_unavailable" => AppErrorKind::ModelUnavailable,
+            "cache_processing_timeout" => AppErrorKind::CacheProcessingTimeout,
+            "overloaded" => AppErrorKind::Overloaded {
+                retry_after_seconds,
+            },
+            "budget_exceeded" => AppErrorKind::BudgetExceeded {
+                retry_after_seconds,
+            },
+            "too_many_auth_failures" => AppErrorKind::AuthThrottled {
+                retry_after_seconds,
+            },
+            _ => AppErrorKind::UpstreamFailure,
+        }
+    }
+}
+
 impl LockGuard {
     fn new(cache: Option<crate::cache::RedisCache>, key: String) -> Self {
         Self {
@@ -355,13 +474,26 @@ impl LockGuard {
 
     /// Normal path: release now so waiting requests proceed immediately.
     async fn release(&mut self) {
-        if let (Some(cache), Some(token)) = (&self.cache, self.token.take()) {
-            if let Err(err) = cache.release_pending(&self.key, &token).await {
-                eprintln!(
-                    "cache pending lock release failed for key={}: {err}",
-                    self.key
-                );
-            }
+        if let (Some(cache), Some(token)) = (&self.cache, self.token.take())
+            && let Err(err) = cache.release_pending(&self.key, &token).await
+        {
+            eprintln!(
+                "cache pending lock release failed for key={}: {err}",
+                self.key
+            );
+        }
+    }
+
+    /// Publishes a failure for followers. On success Redis retains the lock
+    /// until the short outcome TTL expires, then a follower can take over.
+    async fn publish(&mut self, outcome: &LeaderOutcome) {
+        let (Some(cache), Some(token)) = (self.cache.clone(), self.token.clone()) else {
+            return;
+        };
+        match cache.publish_outcome(&self.key, &token, outcome).await {
+            Ok(true) => self.token = None,
+            Ok(false) => eprintln!("cache outcome was not published: lock ownership changed"),
+            Err(err) => eprintln!("cache outcome publish failed for key={}: {err}", self.key),
         }
     }
 }
@@ -413,6 +545,168 @@ async fn acquire_inference_slot(
     }
 }
 
+struct UpstreamCall {
+    state: AppState,
+    request: ChatCompletionRequest,
+    decision: RouteDecision,
+    recorder: Recorder,
+    cache_key: String,
+    cacheable: bool,
+    ttl_override: Option<u64>,
+    semantic_ctx: Option<String>,
+    embedding: Option<Vec<f32>>,
+    guard: String,
+    lock: LockGuard,
+    completion_id: String,
+    slot: Option<(tokio::sync::OwnedSemaphorePermit, crate::metrics::InFlight)>,
+}
+
+impl UpstreamCall {
+    async fn run(mut self) -> Result<CompletionOutcome, AppErrorKind> {
+        let upstream_started = Instant::now();
+        let url = self.state.chat_url();
+        let mut result = call_model(&self.state, &url, &self.request, &self.decision.model).await;
+        if matches!(
+            result,
+            Err(RetryOutcome::Permanent(AppErrorKind::ModelUnavailable))
+        ) && let Some(escalated) = self.state.router.escalation_for(&self.decision)
+        {
+            eprintln!(
+                "model {} unavailable, escalating to {}",
+                self.decision.model, escalated.model
+            );
+            self.decision = escalated;
+            result = call_model(&self.state, &url, &self.request, &self.decision.model).await;
+        }
+        crate::metrics::global()
+            .upstream_duration
+            .observe(upstream_started.elapsed());
+        drop(self.slot.take());
+
+        match result {
+            Ok(upstream) => {
+                let body = build_response(&upstream, &self.completion_id);
+                let usage = body.usage.clone();
+                let cost = self.state.pricing.cost_usd(
+                    &self.decision.model,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                );
+                let baseline = self
+                    .state
+                    .pricing
+                    .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
+                let incomplete = !upstream.done
+                    || upstream.done_reason.as_deref() == Some("length")
+                    || upstream.message.content.trim().is_empty();
+
+                if incomplete {
+                    let kind = AppErrorKind::UpstreamFailure;
+                    self.lock.publish(&LeaderOutcome::from_kind(&kind)).await;
+                    self.lock.release().await;
+                    self.recorder
+                        .billable_failure(
+                            &self.decision.model,
+                            self.decision.route,
+                            self.completion_id,
+                            "incomplete_upstream_response",
+                            &usage,
+                        )
+                        .await;
+                    return Err(kind);
+                }
+
+                if self.cacheable && should_cache_response(self.request.stream, true) {
+                    if let Some(cache) = &self.state.cache {
+                        let written = match self.ttl_override {
+                            Some(ttl) => cache.set_json_ttl(&self.cache_key, &body, ttl).await,
+                            None => cache.set_json(&self.cache_key, &body).await,
+                        };
+                        if let Err(err) = written {
+                            eprintln!("cache write failed for key={}: {err}", self.cache_key);
+                        }
+                    }
+                    if let (Some(semantic), Some(context), Some(vector)) = (
+                        &self.state.semantic,
+                        &self.semantic_ctx,
+                        self.embedding.take(),
+                    ) {
+                        let stored = match self.ttl_override {
+                            Some(ttl) => {
+                                semantic
+                                    .store_with_ttl(context, vector, &self.guard, &body, ttl)
+                                    .await
+                            }
+                            None => {
+                                semantic
+                                    .store_with_ttl(
+                                        context,
+                                        vector,
+                                        &self.guard,
+                                        &body,
+                                        semantic.ttl_seconds(),
+                                    )
+                                    .await
+                            }
+                        };
+                        if let Err(err) = stored {
+                            eprintln!("semantic cache write failed: {err}");
+                        }
+                    }
+                }
+                self.lock.release().await;
+
+                if let Some(budget) = &self.state.budget
+                    && let Err(err) = budget
+                        .record(&self.recorder.client_id, usage.total_tokens as u64)
+                        .await
+                {
+                    eprintln!(
+                        "token budget record failed for client {}: {err}",
+                        self.recorder.client_id
+                    );
+                }
+
+                let mut row =
+                    self.recorder
+                        .row("success", &self.decision.model, self.decision.route);
+                row.completion_id = Some(self.completion_id);
+                row.prompt_tokens = Some(usage.prompt_tokens as i32);
+                row.completion_tokens = Some(usage.completion_tokens as i32);
+                row.total_tokens = Some(usage.total_tokens as i32);
+                row.cost_usd = cost;
+                row.baseline_cost_usd = baseline;
+                self.recorder.save(row).await;
+
+                Ok(CompletionOutcome {
+                    response: body,
+                    served_by: ServedBy::Upstream,
+                    route: self.decision.route,
+                    route_reason: self.decision.reason,
+                    cost_usd: cost,
+                    baseline_cost_usd: baseline,
+                    similarity: None,
+                    eligibility: self.recorder.eligibility,
+                })
+            }
+            Err(outcome) => {
+                let kind = outcome.app_error_kind();
+                self.lock.publish(&LeaderOutcome::from_kind(&kind)).await;
+                self.lock.release().await;
+                self.recorder
+                    .failure(
+                        &self.decision.model,
+                        self.decision.route,
+                        Some(self.completion_id),
+                        &failure_code(&outcome),
+                    )
+                    .await;
+                Err(kind)
+            }
+        }
+    }
+}
+
 pub async fn run_completion_with(
     state: &AppState,
     client_id: &str,
@@ -421,6 +715,7 @@ pub async fn run_completion_with(
     origin: Origin,
     cache_ctx: &CacheContext,
 ) -> Result<CompletionOutcome, AppErrorKind> {
+    let _drain_guard = state.drain.guard();
     let started = Instant::now();
     let result = run_completion_inner(state, client_id, request_id, req, origin, cache_ctx).await;
     let m = crate::metrics::global();
@@ -446,7 +741,7 @@ async fn run_completion_inner(
     // 1. Routing. From here on `req.model` is the *resolved* model, so cache
     //    keys are shared between `auto` and explicit requests for that model.
     let requested_model = req.model.clone();
-    let mut decision = state.router.route(&req);
+    let decision = state.router.route(&req);
     let mut req = req;
     req.model = decision.model.clone();
 
@@ -461,8 +756,11 @@ async fn run_completion_inner(
     } = plan;
 
     let rec = Recorder {
-        state,
-        client_id,
+        db: state.db.clone(),
+        pricing: state.pricing.clone(),
+        drain: state.drain.clone(),
+        db_write_semaphore: state.db_write_semaphore.clone(),
+        client_id: client_id.to_string(),
         request_id,
         requested_model,
         origin,
@@ -475,17 +773,15 @@ async fn run_completion_inner(
     let mut guard = String::new();
 
     // 2. Exact cache.
-    if cacheable {
-        if let Some(cache) = &state.cache {
-            match cache.get_json::<ChatResponse>(&cache_key).await {
-                Ok(Some(cached)) => {
-                    return Ok(rec
-                        .cache_hit(cached, ServedBy::ExactCache, &decision, None)
-                        .await);
-                }
-                Ok(None) => {}
-                Err(err) => eprintln!("cache read failed for key={cache_key}: {err}"),
+    if cacheable && let Some(cache) = &state.cache {
+        match cache.get_json::<ChatResponse>(&cache_key).await {
+            Ok(Some(cached)) => {
+                return Ok(rec
+                    .cache_hit(cached, ServedBy::ExactCache, &decision, None)
+                    .await);
             }
+            Ok(None) => {}
+            Err(err) => eprintln!("cache read failed for key={cache_key}: {err}"),
         }
     }
 
@@ -544,36 +840,44 @@ async fn run_completion_inner(
     }
 
     // 5. Single flight: identical in-flight requests wait for one upstream call.
-    if cacheable {
-        if let Some(cache) = &state.cache {
-            match cache.acquire_pending(&cache_key).await {
-                Ok(Some(token)) => lock.token = Some(token),
-                Ok(None) => {
-                    match cache
-                        .wait_for_json::<ChatResponse>(&cache_key, Duration::from_secs(30))
-                        .await
-                    {
-                        Ok(Some(cached)) => {
-                            return Ok(rec
-                                .cache_hit(cached, ServedBy::ExactCache, &decision, None)
-                                .await);
-                        }
-                        Ok(None) => return Err(AppErrorKind::CacheProcessingTimeout),
-                        Err(err) => eprintln!("cache wait failed for key={cache_key}: {err}"),
-                    }
-                }
-                Err(err) => eprintln!("cache pending lock failed for key={cache_key}: {err}"),
+    if cacheable && let Some(cache) = &state.cache {
+        match cache
+            .follow::<ChatResponse, LeaderOutcome>(&cache_key, FOLLOWER_WAIT)
+            .await
+        {
+            Ok(Flight::Value(cached)) => {
+                return Ok(rec
+                    .cache_hit(cached, ServedBy::ExactCache, &decision, None)
+                    .await);
             }
+            Ok(Flight::Outcome(outcome)) => {
+                let kind = outcome.into_kind();
+                rec.failure(&decision.model, decision.route, None, kind.public_code())
+                    .await;
+                return Err(kind);
+            }
+            Ok(Flight::Lead(token)) => lock.token = Some(token),
+            Ok(Flight::TimedOut) => {
+                rec.failure(
+                    &decision.model,
+                    decision.route,
+                    None,
+                    AppErrorKind::CacheProcessingTimeout.public_code(),
+                )
+                .await;
+                return Err(AppErrorKind::CacheProcessingTimeout);
+            }
+            Err(err) => eprintln!("cache flight failed for key={cache_key}: {err}"),
         }
     }
 
     // 6. Upstream call, escalating from the small model when it is unavailable.
-    let url = state.chat_url();
     let completion_id = format!("chat.completion-{}", Uuid::new_v4());
 
     let slot = match acquire_inference_slot(state, origin).await {
         Ok(slot) => slot,
         Err(kind) => {
+            lock.publish(&LeaderOutcome::from_kind(&kind)).await;
             lock.release().await;
             rec.failure(&decision.model, decision.route, None, kind.public_code())
                 .await;
@@ -581,103 +885,29 @@ async fn run_completion_inner(
         }
     };
 
-    let upstream_started = Instant::now();
-    let mut result = call_model(state, &url, &req, &decision.model).await;
-    if matches!(
-        result,
-        Err(RetryOutcome::Permanent(AppErrorKind::ModelUnavailable))
-    ) {
-        if let Some(escalated) = state.router.escalation_for(&decision) {
-            eprintln!(
-                "model {} unavailable, escalating to {}",
-                decision.model, escalated.model
-            );
-            decision = escalated;
-            result = call_model(state, &url, &req, &decision.model).await;
-        }
-    }
-    crate::metrics::global()
-        .upstream_duration
-        .observe(upstream_started.elapsed());
-    drop(slot);
+    let call = UpstreamCall {
+        state: state.clone(),
+        request: req,
+        decision,
+        recorder: rec,
+        cache_key,
+        cacheable,
+        ttl_override,
+        semantic_ctx,
+        embedding,
+        guard,
+        lock,
+        completion_id,
+        slot: Some(slot),
+    };
+    let background_guard = state.drain.guard();
+    let (complete, result) = oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = background_guard;
+        let _ = complete.send(call.run().await);
+    });
 
-    match result {
-        Ok(upstream) => {
-            let body = build_response(&upstream, &completion_id);
-            let usage = body.usage.clone();
-            let cost = state.pricing.cost_usd(
-                &decision.model,
-                usage.prompt_tokens,
-                usage.completion_tokens,
-            );
-            let baseline = state
-                .pricing
-                .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
-
-            // 7. Store for next time.
-            if cacheable && should_cache_response(req.stream, true) {
-                if let Some(cache) = &state.cache {
-                    let written = match ttl_override {
-                        Some(ttl) => cache.set_json_ttl(&cache_key, &body, ttl).await,
-                        None => cache.set_json(&cache_key, &body).await,
-                    };
-                    if let Err(err) = written {
-                        eprintln!("cache write failed for key={cache_key}: {err}");
-                    }
-                }
-                if let (Some(sem), Some(ctx), Some(vector)) =
-                    (&state.semantic, &semantic_ctx, embedding.take())
-                {
-                    let stored = match ttl_override {
-                        Some(ttl) => sem.store_with_ttl(ctx, vector, &guard, &body, ttl).await,
-                        None => {
-                            sem.store_with_ttl(ctx, vector, &guard, &body, sem.ttl_seconds())
-                                .await
-                        }
-                    };
-                    if let Err(err) = stored {
-                        eprintln!("semantic cache write failed: {err}");
-                    }
-                }
-            }
-            lock.release().await;
-
-            if let Some(budget) = &state.budget {
-                if let Err(err) = budget.record(client_id, usage.total_tokens as u64).await {
-                    eprintln!("token budget record failed for client {client_id}: {err}");
-                }
-            }
-
-            let mut row = rec.row("success", &decision.model, decision.route);
-            row.completion_id = Some(completion_id);
-            row.prompt_tokens = Some(usage.prompt_tokens as i32);
-            row.completion_tokens = Some(usage.completion_tokens as i32);
-            row.total_tokens = Some(usage.total_tokens as i32);
-            row.cost_usd = cost;
-            row.baseline_cost_usd = baseline;
-            rec.save(row).await;
-
-            Ok(CompletionOutcome {
-                response: body,
-                served_by: ServedBy::Upstream,
-                route: decision.route,
-                route_reason: decision.reason,
-                cost_usd: cost,
-                baseline_cost_usd: baseline,
-                similarity: None,
-                eligibility: rec.eligibility,
-            })
-        }
-        Err(outcome) => {
-            lock.release().await;
-            rec.failure(
-                &decision.model,
-                decision.route,
-                Some(completion_id),
-                &failure_code(&outcome),
-            )
-            .await;
-            Err(outcome.app_error_kind())
-        }
-    }
+    result
+        .await
+        .unwrap_or(Err(AppErrorKind::InternalServerError))
 }

@@ -40,6 +40,17 @@ auth → rate limit → ① route model → ② exact cache → ③ semantic cac
 | 13 | **Safe caching policy, TIRAC** (`cache/policy.rs`, `CACHE_POLICY=tirac`) | Classifies each request *before* touching a cache: **non-cacheable** (personal/time-sensitive terms, e.g. "my account balance": never read or stored), **exact-only** (code: repeats hit, fuzzy matches don't), **cacheable** (general, or *product* with a stricter similarity floor and shorter TTL). Keys are HMAC-SHA256 over tenant (from the API key only), a per-tenant **namespace version**, optional `x-cache-scope` and `x-context-version`, model, parameters and full history, so keys can't be forged or probed, and `POST /v1/cache/invalidate` orphans one tenant's cache in O(1). Fails closed: if the namespace store is down, nothing is cached. The decision is returned in `x-gateway-cache-eligibility` and stored in `chat_requests.cache_eligibility` | safety of caching |
 | 12 | **Graceful shutdown, env-configurable limits** | SIGTERM drains connections; rate-limit capacity/refill are env vars (they were hard-coded) | operability |
 
+### Redis single-flight outcome sharing
+
+Exact-cache misses for the same cache key now coordinate through a Redis pending lock and an ownership token. The first request that acquires the lock is the leader; concurrent requests follow that flight instead of immediately issuing another model call. A follower can receive one of four states through `Flight<T, O>`:
+
+* `Value(T)`: the leader populated the normal response cache, so the follower serves that cached response.
+* `Outcome(O)`: the leader failed and published a short-lived, serialized failure outcome. The completion pipeline maps it back to the corresponding `AppErrorKind`, preserving retry delays where applicable.
+* `Lead(String)`: the pending lock no longer exists and this request atomically acquired a new ownership token, so it takes over the model call.
+* `TimedOut`: no cached result or outcome arrived before the follow deadline; the request returns the existing cache-processing timeout.
+
+`publish_outcome` verifies the lock's ownership token in a Redis script before publishing. The outcome is stored under a token-specific key for 10 seconds, and the pending lock is shortened to the same TTL. This gives followers a window to observe the failure; once it expires, a later follower may become leader. If the original request is cancelled before publishing, its lock guard releases the lock so another request can take over. Redis errors remain fail-open in the completion path, which continues without single-flight coordination. The old value-only `wait_for_json` helper is retained for tests only.
+
 ## 3. How it was verified
 
 * **157 automated tests** (43 original + 114 new, including adversarial TIRAC isolation tests: cross-tenant identical and similar misses, scope / context-version / model / namespace changes, sensitive and code requests, stricter product threshold, fail-closed, spoofed `tenant_id` rejected, revoked key 401), stable over repeated parallel runs, passing with no `.env`

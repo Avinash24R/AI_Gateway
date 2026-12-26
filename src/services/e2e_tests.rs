@@ -24,7 +24,7 @@ use crate::{
     batch::{self, BatchRepository},
     budget::TokenBudget,
     cache::{
-        RedisCache, SemanticCache,
+        RedisCache, SemanticCache, build_cache_key,
         policy::{
             CacheContext, CachePolicy, DEFAULT_EXACT_ONLY, DEFAULT_NON_CACHEABLE,
             DEFAULT_PERSONAL_TERMS, DEFAULT_PRODUCT_TERMS, RequestedMode, TiracPolicy,
@@ -49,6 +49,8 @@ struct Mock {
     chat_models: Arc<Mutex<Vec<String>>>,
     missing_models: Arc<HashSet<String>>,
     delay_ms: u64,
+    empty_response: bool,
+    truncated_response: bool,
     /// `Authorization` header of every request the mock received.
     auth_seen: Arc<Mutex<Vec<Option<String>>>>,
     /// When non-zero, chat answers with this status instead of a completion.
@@ -78,6 +80,11 @@ async fn mock_chat(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
     );
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    mock.chat_models.lock().unwrap().push(model.clone());
+    if mock.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
+    }
     if mock.force_status != 0 {
         let status = StatusCode::from_u16(mock.force_status).unwrap();
         let mut response = status.into_response();
@@ -88,19 +95,15 @@ async fn mock_chat(
         }
         return response;
     }
-    let model = body["model"].as_str().unwrap_or_default().to_string();
     if mock.missing_models.contains(&model) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if mock.delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
-    }
-    mock.chat_models.lock().unwrap().push(model.clone());
 
     Json(json!({
         "model": model,
-        "message": { "role": "assistant", "content": format!("answer from {model}") },
-        "done": true,
+        "message": { "role": "assistant", "content": if mock.empty_response { "".to_string() } else { format!("answer from {model}") } },
+        "done": !mock.truncated_response,
+        "done_reason": if mock.truncated_response { "length" } else { "stop" },
         "prompt_eval_count": 100,
         "eval_count": 50
     }))
@@ -120,6 +123,11 @@ async fn mock_openai_chat(
             .map(str::to_string),
     );
     mock.bodies.lock().unwrap().push(body.clone());
+    let model = body["model"].as_str().unwrap_or_default().to_string();
+    mock.chat_models.lock().unwrap().push(model.clone());
+    if mock.delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(mock.delay_ms)).await;
+    }
     if mock.force_status != 0 {
         let status = StatusCode::from_u16(mock.force_status).unwrap();
         let mut response = status.into_response();
@@ -130,17 +138,15 @@ async fn mock_openai_chat(
         }
         return response;
     }
-    let model = body["model"].as_str().unwrap_or_default().to_string();
-    mock.chat_models.lock().unwrap().push(model.clone());
     Json(json!({
         "id": "chatcmpl-mock",
         "object": "chat.completion",
         "model": model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": format!("answer from {model}"),
+            "message": { "role": "assistant", "content": if mock.empty_response { "".to_string() } else { format!("answer from {model}") },
                          "reasoning": "hidden chain of thought" },
-            "finish_reason": "stop"
+            "finish_reason": if mock.truncated_response { "length" } else { "stop" }
         }],
         "usage": { "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150 }
     }))
@@ -184,6 +190,34 @@ async fn test_pool() -> PgPool {
         .expect("test database must be running");
     sqlx::migrate!("./migrations").run(&pool).await.unwrap();
     pool
+}
+
+async fn cleanup_batch_client(pool: &PgPool, client_id: &str) {
+    sqlx::query("DELETE FROM batch_jobs WHERE client_id = $1")
+        .bind(client_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM batch_client_turns WHERE client_id = $1")
+        .bind(client_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn clear_test_batch_queue(pool: &PgPool) {
+    sqlx::query("DELETE FROM batch_jobs")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM batch_client_turns")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM batch_pause")
+        .execute(pool)
+        .await
+        .unwrap();
 }
 
 fn test_embedder(url: &str) -> Embedder {
@@ -388,6 +422,122 @@ async fn concurrent_identical_requests_share_one_model_call() {
 }
 
 #[tokio::test]
+async fn concurrent_identical_failures_are_shared_with_followers() {
+    let (mut state, mock) = base_state(Mock {
+        force_status: 503,
+        delay_ms: 300,
+        ..Mock::default()
+    })
+    .await;
+    state.cache = Some(RedisCache::new(redis(), 30));
+    let client = unique_client();
+    let prompt = format!("shared provider failure {}", Uuid::new_v4());
+
+    let first_state = state.clone();
+    let first_client = client.clone();
+    let first_prompt = prompt.clone();
+    let first = tokio::spawn(async move {
+        call(&first_state, &first_client, chat("auto", &first_prompt)).await
+    });
+    for _ in 0..100 {
+        if mock.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        mock.calls(),
+        1,
+        "the leader should be inside the provider call"
+    );
+
+    let follower = call(&state, &client, chat("auto", &prompt)).await;
+    let leader = first.await.unwrap();
+    assert!(matches!(leader, Err(AppErrorKind::UpstreamFailure)));
+    assert!(matches!(follower, Err(AppErrorKind::UpstreamFailure)));
+    assert_eq!(
+        mock.calls(),
+        1,
+        "the follower must consume the leader's failure"
+    );
+    let failed_requests: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_requests WHERE client_id = $1 AND status = 'failed'",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_requests, 2,
+        "both callers need request-level accounting"
+    );
+}
+
+#[tokio::test]
+async fn follower_takes_over_when_the_previous_leader_lock_is_gone() {
+    let (mut state, mock) = base_state(Mock::default()).await;
+    let cache = RedisCache::new(redis(), 30);
+    state.cache = Some(cache.clone());
+    let client = unique_client();
+    let prompt = format!("leader takeover {}", Uuid::new_v4());
+    let cache_key = build_cache_key(&client, &chat("tiny-model", &prompt)).unwrap();
+
+    let abandoned_token = cache.acquire_pending(&cache_key).await.unwrap().unwrap();
+    assert!(
+        cache
+            .release_pending(&cache_key, &abandoned_token)
+            .await
+            .unwrap()
+    );
+
+    let result = call(&state, &client, chat("tiny-model", &prompt)).await;
+    assert!(result.is_ok());
+    assert_eq!(mock.calls(), 1, "the follower should become the new leader");
+}
+
+#[tokio::test]
+async fn incomplete_and_truncated_provider_replies_are_not_cached() {
+    for (empty_response, truncated_response) in [(true, false), (false, true)] {
+        let (mut state, mock) = base_state(Mock {
+            empty_response,
+            truncated_response,
+            ..Mock::default()
+        })
+        .await;
+        state.cache = Some(RedisCache::new(redis(), 30));
+        let client = unique_client();
+        let prompt = format!("response that must not be cached {}", Uuid::new_v4());
+        let request = chat("tiny-model", &prompt);
+        let cache_key = build_cache_key(&client, &request).unwrap();
+
+        let result = call(&state, &client, request).await;
+        assert!(matches!(result, Err(AppErrorKind::UpstreamFailure)));
+        assert!(state.drain.wait(Duration::from_secs(2)).await);
+        let cached: Option<crate::models::chat::ChatResponse> = state
+            .cache
+            .as_ref()
+            .unwrap()
+            .get_json(&cache_key)
+            .await
+            .unwrap();
+        assert!(cached.is_none(), "incomplete output must not poison cache");
+
+        let accounting: (String, String, i32, f64) = sqlx::query_as(
+            "SELECT status, error_code, total_tokens, cost_usd FROM chat_requests WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&client)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(accounting.0, "failed");
+        assert_eq!(accounting.1, "incomplete_upstream_response");
+        assert_eq!(accounting.2, 150);
+        assert!(accounting.3 > 0.0, "billable usage must be accounted");
+        assert_eq!(mock.calls(), 1);
+    }
+}
+
+#[tokio::test]
 async fn semantic_cache_reuses_answers_for_paraphrases_only() {
     let (mut state, mock) = base_state(Mock::default()).await;
     state.semantic = Some(SemanticCache::new(redis(), 0.8, 60, 50).unwrap());
@@ -575,8 +725,9 @@ async fn budget_blocks_model_calls_but_not_cache_hits() {
 async fn batch_items_are_processed_by_background_worker() {
     let _queue = crate::batch::queue_test_lock().lock().await;
     let (mut state, mock) = base_state(Mock::default()).await;
+    clear_test_batch_queue(&state.db).await;
     state.batch_workers = 1;
-    batch::spawn_workers(state.clone());
+    let workers = batch::spawn_workers(state.clone());
 
     let client = unique_client();
     let repo = BatchRepository::new(state.db.clone());
@@ -620,6 +771,114 @@ async fn batch_items_are_processed_by_background_worker() {
             .await
             .unwrap();
     assert_eq!(origin.0, "batch");
+
+    cleanup_batch_client(&state.db, &client).await;
+    for worker in &workers {
+        worker.abort();
+    }
+    for worker in workers {
+        let _ = worker.await;
+    }
+}
+
+#[tokio::test]
+async fn batch_claims_rotate_between_clients_when_both_have_work() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
+    let (state, _mock) = base_state(Mock::default()).await;
+    clear_test_batch_queue(&state.db).await;
+    let repo = BatchRepository::new(state.db.clone());
+    let client_a = format!("fair-a-{}", Uuid::new_v4());
+    let client_b = format!("fair-b-{}", Uuid::new_v4());
+    let requests = vec![chat("tiny-model", "first"), chat("tiny-model", "second")];
+    repo.enqueue(&client_a, &requests).await.unwrap();
+    repo.enqueue(&client_b, &requests).await.unwrap();
+
+    let first = repo
+        .claim_next()
+        .await
+        .unwrap()
+        .expect("first runnable job");
+    let second = repo
+        .claim_next()
+        .await
+        .unwrap()
+        .expect("second client turn");
+    assert_ne!(
+        first.client_id, second.client_id,
+        "the first client's remaining job must not jump ahead of an unserved client"
+    );
+
+    cleanup_batch_client(&state.db, &client_a).await;
+    cleanup_batch_client(&state.db, &client_b).await;
+}
+
+#[tokio::test]
+async fn provider_429_defers_batch_job_without_spending_attempts() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
+    let (mut state, mock) = base_state(Mock {
+        force_status: 429,
+        ..Mock::default()
+    })
+    .await;
+    clear_test_batch_queue(&state.db).await;
+    state.batch_workers = 1;
+    let client = unique_client();
+    let repo = BatchRepository::new(state.db.clone());
+    let batch_id = repo
+        .enqueue(&client, &[chat("tiny-model", "throttle me")])
+        .await
+        .unwrap();
+    let workers = batch::spawn_workers(state.clone());
+
+    let job_id: (Uuid,) = sqlx::query_as("SELECT id FROM batch_jobs WHERE batch_id = $1")
+        .bind(batch_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let mut deferred = None;
+    for _ in 0..80 {
+        deferred = sqlx::query_as::<_, (String, i32, bool, bool)>(
+            "SELECT status, attempts, run_after > NOW(), throttled_since IS NOT NULL FROM batch_jobs WHERE id = $1",
+        )
+        .bind(job_id.0)
+        .fetch_one(&state.db)
+        .await
+        .ok();
+        if deferred
+            .as_ref()
+            .is_some_and(|row| row.0 == "queued" && row.2 && row.3)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, attempts, scheduled, throttled) = deferred.expect("job row remains present");
+    assert_eq!(status, "queued");
+    assert_eq!(attempts, 0, "provider throttling must not consume retries");
+    assert!(scheduled, "the job should be deferred until Retry-After");
+    assert!(throttled);
+    let paused: (bool,) =
+        sqlx::query_as("SELECT resume_at > NOW() FROM batch_pause WHERE id = TRUE")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(
+        paused.0,
+        "the shared batch lane should honor provider Retry-After"
+    );
+    assert_eq!(mock.calls(), 1);
+
+    for worker in &workers {
+        worker.abort();
+    }
+    for worker in workers {
+        let _ = worker.await;
+    }
+    cleanup_batch_client(&state.db, &client).await;
+    sqlx::query("DELETE FROM batch_pause WHERE id = TRUE")
+        .execute(&state.db)
+        .await
+        .unwrap();
 }
 
 fn request(method: &str, uri: &str, key: Option<&str>, body: Option<Value>) -> Request<Body> {
@@ -768,8 +1027,11 @@ async fn http_api_exposes_routing_headers_usage_and_admin_report() {
 
 #[tokio::test]
 async fn http_batch_endpoints_validate_and_scope_by_client() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
     let (mut state, _mock) = base_state(Mock::default()).await;
+    clear_test_batch_queue(&state.db).await;
     state.batch_workers = 1;
+    let pool = state.db.clone();
     let app = create_app_with_state(state);
 
     let empty = app
@@ -834,6 +1096,67 @@ async fn http_batch_endpoints_validate_and_scope_by_client() {
 
     let unauthenticated = app.oneshot(request("GET", &url, None, None)).await.unwrap();
     assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+    cleanup_batch_client(&pool, crate::config::settings::DEFAULT_CLIENT_ID).await;
+}
+
+#[tokio::test]
+async fn batch_rate_limit_charges_each_item_as_one_atomic_cost() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
+    let (mut state, _mock) = base_state(Mock::default()).await;
+    clear_test_batch_queue(&state.db).await;
+    state.batch_workers = 1;
+    state.rate_limiter = Some(crate::rate_limit::redis::RateLimiter::new(
+        redis(),
+        crate::rate_limit::redis::RateLimitConfig::new(true, 3, 0.000001, 1),
+    ));
+    let pool = state.db.clone();
+    let client_id = crate::config::settings::DEFAULT_CLIENT_ID;
+    let redis_client = redis();
+    let mut redis_conn = redis_client
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(format!("rate_limit:{client_id}"))
+        .query_async(&mut redis_conn)
+        .await
+        .unwrap();
+
+    let app = create_app_with_state(state);
+    let body = json!({"requests": [
+        {"model": "tiny-model", "messages": [{"role": "user", "content": "one"}]},
+        {"model": "tiny-model", "messages": [{"role": "user", "content": "two"}]}
+    ]});
+    let first = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v1/batches",
+            Some("test-secret"),
+            Some(body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+    let second = app
+        .oneshot(request(
+            "POST",
+            "/v1/batches",
+            Some("test-secret"),
+            Some(json!({"requests": [{"model": "tiny-model", "messages": [{"role": "user", "content": "three"}]}]})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    cleanup_batch_client(&pool, client_id).await;
+    let _: () = redis::cmd("DEL")
+        .arg(format!("rate_limit:{client_id}"))
+        .query_async(&mut redis_conn)
+        .await
+        .unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -1754,56 +2077,77 @@ async fn http_overload_is_503_with_retry_after_header() {
 }
 
 #[tokio::test]
-async fn cancelled_request_releases_the_single_flight_lock() {
-    let (mut state, _mock) = tirac_state().await;
-    state.router = state.router.clone();
-    let url = state.base_url.clone();
-    // Slow mock so the request is still inside the model call when we cancel it.
-    let (slow_state, _slow_mock) = base_state(Mock {
-        delay_ms: 1500,
+async fn cancelled_request_keeps_model_work_and_accounting_alive() {
+    let (mut state, mock) = base_state(Mock {
+        delay_ms: 1200,
         ..Mock::default()
     })
     .await;
-    state.base_url = slow_state.base_url.clone();
-    let _ = url;
-    let a = unique_client();
-    let ctx = CacheContext::default();
-    let CachePolicy::Tirac(policy) = &state.policy else {
-        panic!()
-    };
-    let exact = policy.exact_key(&a, 0, &ctx, &chat("m", Q)).unwrap();
-    let pending = crate::cache::key::build_pending_key(&exact);
+    state.cache = Some(RedisCache::new(redis(), 30));
+    let client = unique_client();
+    let prompt = format!("long-running request {}", Uuid::new_v4());
+    let request_id = Uuid::new_v4();
+    let cache_key = build_cache_key(&client, &chat("tiny-model", &prompt)).unwrap();
+    let pending_key = crate::cache::key::build_pending_key(&cache_key);
 
-    let s = state.clone();
-    let a2 = a.clone();
-    let task =
-        tokio::spawn(
-            async move { call_ctx(&s, &a2, chat("m", Q), &CacheContext::default()).await },
-        );
+    let request_state = state.clone();
+    let request_client = client.clone();
+    let request_prompt = prompt.clone();
+    let task = tokio::spawn(async move {
+        run_completion(
+            &request_state,
+            &request_client,
+            request_id,
+            chat("tiny-model", &request_prompt),
+            Origin::Interactive,
+        )
+        .await
+    });
+
+    for _ in 0..100 {
+        if mock.calls() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mock.calls(), 1, "provider must have accepted the call");
+    task.abort(); // simulate the HTTP client disconnecting
+
     let mut conn = redis().get_multiplexed_async_connection().await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let held: i64 = redis::cmd("EXISTS")
-        .arg(&pending)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(held, 1, "lock is held while the model works");
-
-    task.abort(); // the client went away
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-    let after: i64 = redis::cmd("EXISTS")
-        .arg(&pending)
+        .arg(&pending_key)
         .query_async(&mut conn)
         .await
         .unwrap();
     assert_eq!(
-        after, 0,
-        "lock is released on cancellation, not after its TTL"
+        held, 1,
+        "the detached model task still owns its flight lock"
     );
+
+    assert!(state.drain.wait(Duration::from_secs(5)).await);
+    assert_eq!(state.inflight.available_permits(), 8);
+    let cached: Option<crate::models::chat::ChatResponse> = state
+        .cache
+        .as_ref()
+        .unwrap()
+        .get_json(&cache_key)
+        .await
+        .unwrap();
+    assert!(
+        cached.is_some(),
+        "the detached task should populate the cache"
+    );
+
+    let saved: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_requests WHERE request_id = $1 AND status = 'success'",
+    )
+    .bind(request_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
     assert_eq!(
-        state.inflight.available_permits(),
-        8,
-        "the inference slot is returned too"
+        saved, 1,
+        "disconnected callers still get cost/accounting rows"
     );
 }
 
@@ -1853,6 +2197,7 @@ async fn failed_logins_are_throttled_per_address_before_the_database() {
 
 #[tokio::test]
 async fn batch_retention_deletes_only_old_finished_rows() {
+    let _queue = crate::batch::queue_test_lock().lock().await;
     let pool = test_pool().await;
     let client = unique_client();
     let batch = Uuid::new_v4();
@@ -1880,7 +2225,6 @@ async fn batch_retention_deletes_only_old_finished_rows() {
     .await
     .unwrap();
     let repo = crate::batch::BatchRepository::new(pool.clone());
-    // Another test's worker may already have run the same purge; the end state is what matters.
     repo.purge_finished(7).await.unwrap();
     let left: Vec<(i32,)> =
         sqlx::query_as("SELECT item_index FROM batch_jobs WHERE batch_id = $1 ORDER BY item_index")

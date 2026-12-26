@@ -5,6 +5,19 @@ use tokio::time::sleep;
 
 use super::{conn::RedisConn, key::build_pending_key};
 
+const OUTCOME_TTL_SECONDS: u64 = 10;
+
+fn outcome_key(ownership_token: &str) -> String {
+    format!("outcome:{ownership_token}")
+}
+
+pub enum Flight<T, O> {
+    Value(T),
+    Outcome(O),
+    Lead(String),
+    TimedOut,
+}
+
 #[derive(Clone)]
 pub struct RedisCache {
     client: RedisConn,
@@ -13,6 +26,7 @@ pub struct RedisCache {
 }
 
 impl RedisCache {
+    #[cfg(test)]
     pub fn new(client: redis::Client, ttl_seconds: u64) -> Self {
         Self::new_with_pending_ttl(client, ttl_seconds, 180)
     }
@@ -128,6 +142,7 @@ impl RedisCache {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn delete(&self, key: &str) -> redis::RedisResult<()> {
         let mut conn = self.client.get().await?;
         let _: usize = redis::cmd("DEL").arg(key).query_async(&mut conn).await?;
@@ -179,6 +194,97 @@ impl RedisCache {
         Ok(released == 1)
     }
 
+    /// Publishes a short-lived outcome for followers while retaining the
+    /// pending lock briefly so they can discover it by ownership token.
+    pub async fn publish_outcome<O>(
+        &self,
+        cache_key: &str,
+        ownership_token: &str,
+        outcome: &O,
+    ) -> redis::RedisResult<bool>
+    where
+        O: Serialize,
+    {
+        let payload = serde_json::to_string(outcome).map_err(|error| {
+            redis::RedisError::from((
+                redis::ErrorKind::TypeError,
+                "single-flight outcome could not be serialized",
+                error.to_string(),
+            ))
+        })?;
+        let pending_key = build_pending_key(cache_key);
+        let outcome_key = outcome_key(ownership_token);
+        let mut conn = self.client.get().await?;
+
+        let script = redis::Script::new(
+            r#"
+            if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+                return 0
+            end
+            redis.call("SET", KEYS[2], ARGV[2], "EX", ARGV[3])
+            redis.call("EXPIRE", KEYS[1], ARGV[3])
+            return 1
+            "#,
+        );
+        let published: i32 = script
+            .key(pending_key)
+            .key(outcome_key)
+            .arg(ownership_token)
+            .arg(payload)
+            .arg(OUTCOME_TTL_SECONDS)
+            .invoke_async(&mut conn)
+            .await?;
+
+        Ok(published == 1)
+    }
+
+    /// Follows an in-flight request: read its cached value or published
+    /// outcome, take leadership if the previous lock disappeared, or time out.
+    pub async fn follow<T, O>(
+        &self,
+        cache_key: &str,
+        timeout: Duration,
+    ) -> redis::RedisResult<Flight<T, O>>
+    where
+        T: DeserializeOwned,
+        O: DeserializeOwned,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            if let Some(value) = self.get_json::<T>(cache_key).await? {
+                return Ok(Flight::Value(value));
+            }
+
+            let pending_key = build_pending_key(cache_key);
+            let mut conn = self.client.get().await?;
+            let owner: Option<String> = redis::cmd("GET")
+                .arg(&pending_key)
+                .query_async(&mut conn)
+                .await?;
+
+            if let Some(owner) = owner {
+                if let Some(outcome) = self.get_json::<O>(&outcome_key(&owner)).await? {
+                    return Ok(Flight::Outcome(outcome));
+                }
+            } else if let Some(token) = self.acquire_pending(cache_key).await? {
+                // Close the race where a leader writes the value as its lock
+                // expires and this follower acquires the now-free key.
+                if let Some(value) = self.get_json::<T>(cache_key).await? {
+                    let _ = self.release_pending(cache_key, &token).await;
+                    return Ok(Flight::Value(value));
+                }
+                return Ok(Flight::Lead(token));
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(Flight::TimedOut);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[cfg(test)]
     pub async fn wait_for_json<T>(
         &self,
         cache_key: &str,
@@ -208,8 +314,49 @@ mod tests {
     use super::*;
 
     fn redis_cache() -> RedisCache {
-        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
+        let client =
+            redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
         RedisCache::new(client, 2)
+    }
+
+    #[tokio::test]
+    async fn followers_receive_outcomes_and_take_over_expired_flights() {
+        let cache = redis_cache();
+        let key = format!("cache:test-flight:{}", uuid::Uuid::new_v4());
+        let token = match cache
+            .follow::<serde_json::Value, String>(&key, Duration::from_secs(1))
+            .await
+            .unwrap()
+        {
+            Flight::Lead(token) => token,
+            _ => panic!("first request should become the flight leader"),
+        };
+
+        assert!(
+            cache
+                .publish_outcome(&key, &token, &"upstream_timeout".to_string())
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            cache
+                .follow::<serde_json::Value, String>(&key, Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Flight::Outcome(outcome) if outcome == "upstream_timeout"
+        ));
+
+        cache.delete(&build_pending_key(&key)).await.unwrap();
+        let takeover = cache
+            .follow::<serde_json::Value, String>(&key, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(matches!(&takeover, Flight::Lead(_)));
+
+        cache.delete(&outcome_key(&token)).await.unwrap();
+        if let Flight::Lead(takeover_token) = takeover {
+            cache.release_pending(&key, &takeover_token).await.unwrap();
+        }
     }
 
     #[tokio::test]

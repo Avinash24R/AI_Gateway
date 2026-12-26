@@ -152,7 +152,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(used, 100);
-                assert!(retry_after_seconds >= 1 && retry_after_seconds <= 86_400);
+                assert!((1..=86_400).contains(&retry_after_seconds));
             }
             other => panic!("expected exhausted, got {other:?}"),
         }

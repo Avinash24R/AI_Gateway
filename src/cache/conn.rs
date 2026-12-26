@@ -62,6 +62,7 @@ impl RedisConn {
     }
 
     /// How many times a connection was established (for tests and metrics).
+    #[cfg(test)]
     pub fn connect_attempts(&self) -> usize {
         self.inits.load(Ordering::Relaxed)
     }

@@ -14,7 +14,7 @@ use crate::{
     services::ollama::AppState,
 };
 
-fn rate_limited_response(request_id: &str, retry_after_seconds: u64) -> Response {
+pub(crate) fn rate_limited_response(request_id: &str, retry_after_seconds: u64) -> Response {
     let body = json!({
         "error": {
             "code": "rate_limited",
@@ -32,7 +32,7 @@ fn rate_limited_response(request_id: &str, retry_after_seconds: u64) -> Response
         .into_response()
 }
 
-fn rate_limit_unavailable_response(request_id: &str) -> Response {
+pub(crate) fn rate_limit_unavailable_response(request_id: &str) -> Response {
     let body = json!({
         "error": {
             "code": "rate_limit_unavailable",
@@ -163,7 +163,8 @@ mod tests {
 
     #[tokio::test]
     async fn valid_api_key_with_enabled_redis_is_rate_limited() {
-        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
+        let client =
+            redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()

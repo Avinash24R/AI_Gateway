@@ -31,8 +31,8 @@ use crate::{
     cost::{Price, PricingTable},
     errors::app_error::{AppError, AppErrorKind, map_json_rejection},
     models::chat::{
-        ChatCompletionRequest, ChatMessageRequest, ChatResponse, ChatRole, OllamaChatRequest,
-        OllamaChatResponse, OpenAiChatRequest, OpenAiChatResponse,
+        ChatCompletionRequest, ChatResponse, OllamaChatRequest, OllamaChatResponse,
+        OpenAiChatRequest, OpenAiChatResponse,
     },
     rate_limit::{
         middleware::rate_limit_middleware,
@@ -41,6 +41,7 @@ use crate::{
     router::ModelRouter,
     services::{
         completion::{CompletionOutcome, Origin, run_completion_with},
+        drain::Drain,
         embeddings::Embedder,
         upstream::{Provider, UpstreamConfig, api_key_from_env, provider_from_env},
     },
@@ -52,6 +53,8 @@ pub struct AppState {
     pub client: Client,
     pub base_url: String,
     pub db: PgPool,
+    pub drain: Drain,
+    pub db_write_semaphore: Arc<Semaphore>,
     pub settings: AppSettings,
     pub rate_limiter: Option<RateLimiter>,
     pub cache: Option<RedisCache>,
@@ -347,6 +350,8 @@ impl AppState {
             client,
             base_url,
             db,
+            drain: Drain::default(),
+            db_write_semaphore: Arc::new(Semaphore::new(16)),
             settings,
             rate_limiter: build_rate_limiter()?,
             cache,
@@ -374,6 +379,7 @@ impl AppState {
         format!("{}{}", self.base_url, self.provider.chat_path())
     }
 
+    #[cfg(test)]
     pub fn new(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Self {
         Self::try_new(base_url, db, settings).expect("failed to initialize application state")
     }
@@ -527,7 +533,10 @@ pub(crate) async fn call_ollama_with_retry(
 }
 
 async fn health() -> impl IntoResponse {
-    (StatusCode::OK, "AI Gateway server is running — made by AVinash")
+    (
+        StatusCode::OK,
+        "AI Gateway server is running — made by AVinash",
+    )
 }
 
 pub(crate) fn should_cache_response(stream: bool, upstream_succeeded: bool) -> bool {
@@ -732,6 +741,7 @@ async fn request_id_middleware(mut req: Request, next: Next) -> Response {
     response
 }
 
+#[cfg(test)]
 pub fn create_app(base_url: impl Into<String>, db: PgPool, settings: AppSettings) -> Router {
     let state = AppState::new(base_url, db, settings);
     create_app_with_state(state)
@@ -779,6 +789,8 @@ pub fn create_app_with_state(state: AppState) -> Router {
 
 #[cfg(test)]
 mod tests {
+    use crate::models::chat::{ChatMessageRequest, ChatRole};
+
     #[test]
     fn production_redis_must_require_a_password() {
         use super::check_redis_url_for_production as check;

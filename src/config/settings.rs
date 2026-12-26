@@ -4,6 +4,7 @@ pub fn load_env() {
     dotenvy::dotenv().ok();
 }
 
+#[cfg(test)]
 pub fn get_required_env(name: &str) -> String {
     load_env();
     env::var(name).unwrap_or_else(|_| panic!("{name} must be set in the environment or .env file"))
@@ -61,6 +62,7 @@ pub fn is_valid_identifier(value: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct AppSettings {
     /// Kept for backwards compatibility: the key of the default client.
+    #[allow(dead_code)]
     pub gateway_api_key: String,
     /// Every client allowed to call the gateway (always at least one).
     pub clients: Vec<ClientCredential>,
@@ -69,6 +71,7 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    #[cfg(test)]
     pub fn new(gateway_api_key: impl Into<String>) -> Self {
         let gateway_api_key = gateway_api_key.into();
         let trimmed = gateway_api_key.trim();
@@ -106,14 +109,14 @@ impl AppSettings {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
 
-        if let Some(key) = &single_key {
-            if !clients.iter().any(|c| c.client_id == DEFAULT_CLIENT_ID) {
-                clients.push(ClientCredential {
-                    client_id: DEFAULT_CLIENT_ID.to_string(),
-                    api_key: key.clone(),
-                    scope: DEFAULT_SCOPE.to_string(),
-                });
-            }
+        if let Some(key) = &single_key
+            && !clients.iter().any(|c| c.client_id == DEFAULT_CLIENT_ID)
+        {
+            clients.push(ClientCredential {
+                client_id: DEFAULT_CLIENT_ID.to_string(),
+                api_key: key.clone(),
+                scope: DEFAULT_SCOPE.to_string(),
+            });
         }
 
         if clients.is_empty() {
@@ -139,12 +142,12 @@ impl AppSettings {
                     ));
                 }
             }
-            if let Some(admin) = &admin_api_key {
-                if weak(admin) {
-                    return Err(format!(
-                        "GATEWAY_ADMIN_KEY must be at least {MIN_SECRET_LEN} characters"
-                    ));
-                }
+            if let Some(admin) = &admin_api_key
+                && weak(admin)
+            {
+                return Err(format!(
+                    "GATEWAY_ADMIN_KEY must be at least {MIN_SECRET_LEN} characters"
+                ));
             }
         }
 

@@ -24,19 +24,20 @@ use crate::{
     auth::middleware::AuthenticatedClient,
     errors::app_error::{AppError, AppErrorKind, map_json_rejection},
     models::chat::ChatCompletionRequest,
+    rate_limit::middleware::{rate_limit_unavailable_response, rate_limited_response},
     services::{completion::Origin, ollama::AppState},
 };
 
 pub const MAX_BATCH_ITEMS: usize = 50;
 const MAX_ATTEMPTS: i32 = 3;
 const STALE_RUNNING_MINUTES: i32 = 10;
+const MAX_THROTTLED_MINUTES: i32 = 60;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchSubmitRequest {
     pub requests: Vec<ChatCompletionRequest>,
 }
-
 /// Returns why a submission is invalid, if it is.
 pub fn validate_submission(submission: &BatchSubmitRequest) -> Result<(), &'static str> {
     if submission.requests.is_empty() || submission.requests.len() > MAX_BATCH_ITEMS {
@@ -78,6 +79,7 @@ impl BatchRepository {
         Self { pool }
     }
 
+    #[cfg(test)]
     pub async fn enqueue(
         &self,
         client_id: &str,
@@ -97,6 +99,15 @@ impl BatchRepository {
     ) -> Result<Uuid, sqlx::Error> {
         let batch_id = Uuid::new_v4();
         let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO batch_client_turns (client_id)
+             VALUES ($1)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(client_id)
+        .execute(&mut *tx)
+        .await?;
 
         for (index, request) in requests.iter().enumerate() {
             let payload =
@@ -164,21 +175,64 @@ impl BatchRepository {
     pub async fn claim_next(&self) -> Result<Option<ClaimedJob>, sqlx::Error> {
         let row = sqlx::query(
             r#"
-            UPDATE batch_jobs
-            SET status = 'running', started_at = NOW(), attempts = attempts + 1
-            WHERE id = (
-                SELECT id FROM batch_jobs
-                WHERE attempts < $1
-                  AND (
-                    status = 'queued'
-                    OR (status = 'running'
-                        AND started_at < NOW() - make_interval(mins => $2))
-                  )
-                ORDER BY created_at, item_index
-                FOR UPDATE SKIP LOCKED
-                LIMIT 1
-            )
-            RETURNING id, client_id, request, attempts, scope
+                WITH next_client AS (
+                        SELECT turn.client_id
+                        FROM batch_client_turns AS turn
+                        WHERE NOT EXISTS (
+                                SELECT 1 FROM batch_pause WHERE resume_at > NOW()
+                        )
+                            AND EXISTS (
+                                SELECT 1
+                                FROM batch_jobs AS candidate
+                                WHERE candidate.client_id = turn.client_id
+                                    AND candidate.attempts < $1
+                                    AND (candidate.run_after IS NULL OR candidate.run_after <= NOW())
+                                    AND (
+                                        candidate.status = 'queued'
+                                        OR (candidate.status = 'running'
+                                                AND candidate.started_at < NOW() - make_interval(mins => $2))
+                                    )
+                            )
+                        ORDER BY turn.last_served ASC NULLS FIRST, turn.client_id
+                        FOR UPDATE OF turn SKIP LOCKED
+                        LIMIT 1
+                ),
+                next AS (
+                        SELECT job.id, client.client_id
+                        FROM next_client AS client
+                        JOIN LATERAL (
+                                SELECT candidate.id
+                                FROM batch_jobs AS candidate
+                                WHERE candidate.client_id = client.client_id
+                                    AND candidate.attempts < $1
+                                    AND (candidate.run_after IS NULL OR candidate.run_after <= NOW())
+                                    AND (
+                                        candidate.status = 'queued'
+                                        OR (candidate.status = 'running'
+                                                AND candidate.started_at < NOW() - make_interval(mins => $2))
+                                    )
+                                ORDER BY candidate.created_at, candidate.item_index
+                                FOR UPDATE OF candidate SKIP LOCKED
+                                LIMIT 1
+                        ) AS job ON TRUE
+                ),
+                claimed AS (
+                        UPDATE batch_jobs AS job
+                        SET status = 'running', started_at = NOW(), attempts = job.attempts + 1
+                        FROM next
+                        WHERE job.id = next.id
+                        RETURNING job.id, job.client_id, job.request, job.attempts, job.scope
+                ),
+                served AS (
+                        UPDATE batch_client_turns AS turn
+                        SET last_served = NOW()
+                        FROM claimed
+                        WHERE turn.client_id = claimed.client_id
+                        RETURNING turn.client_id
+                )
+                SELECT claimed.id, claimed.client_id, claimed.request, claimed.attempts, claimed.scope
+                FROM claimed
+                INNER JOIN served USING (client_id)
             "#,
         )
         .bind(MAX_ATTEMPTS)
@@ -216,6 +270,76 @@ impl BatchRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Defers an overloaded job without incrementing its retry attempt.
+    /// Returns false when the job has remained throttled for too long and is
+    /// marked failed instead of being deferred again.
+    pub async fn defer_throttled(
+        &self,
+        id: Uuid,
+        error: &str,
+        retry_after_seconds: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let retry_after_seconds =
+            retry_after_seconds.clamp(1, MAX_THROTTLED_MINUTES as u64 * 60) as i32;
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query(
+            r#"
+            UPDATE batch_jobs
+            SET status = CASE
+                    WHEN throttled_since IS NOT NULL
+                     AND throttled_since <= NOW() - make_interval(mins => $4)
+                    THEN 'failed'
+                    ELSE 'queued'
+                END,
+                attempts = GREATEST(attempts - 1, 0),
+                error = $2,
+                run_after = CASE
+                    WHEN throttled_since IS NOT NULL
+                     AND throttled_since <= NOW() - make_interval(mins => $4)
+                    THEN NULL
+                    ELSE NOW() + make_interval(secs => $3::DOUBLE PRECISION)
+                END,
+                throttled_since = COALESCE(throttled_since, NOW()),
+                finished_at = CASE
+                    WHEN throttled_since IS NOT NULL
+                     AND throttled_since <= NOW() - make_interval(mins => $4)
+                    THEN NOW()
+                    ELSE NULL
+                END
+            WHERE id = $1
+            RETURNING client_id, status = 'queued' AS deferred
+            "#,
+        )
+        .bind(id)
+        .bind(error)
+        .bind(retry_after_seconds)
+        .bind(MAX_THROTTLED_MINUTES)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let deferred: bool = row.try_get("deferred")?;
+        if deferred {
+            sqlx::query(
+                r#"
+                INSERT INTO batch_pause (id, resume_at)
+                VALUES (TRUE, NOW() + make_interval(secs => $1::DOUBLE PRECISION))
+                ON CONFLICT (id) DO UPDATE
+                SET resume_at = GREATEST(batch_pause.resume_at, EXCLUDED.resume_at)
+                "#,
+            )
+            .bind(retry_after_seconds)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(deferred)
     }
 
     pub async fn fail(&self, id: Uuid, error: &str) -> Result<(), sqlx::Error> {
@@ -285,6 +409,14 @@ impl BatchRepository {
             })
             .collect()
     }
+}
+
+/// Tests that start background workers or inspect the shared queue take this
+/// lock, so a running worker cannot claim another test's rows.
+#[cfg(test)]
+pub(crate) fn queue_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 pub fn summarize(batch_id: Uuid, items: &[BatchItem]) -> Value {
@@ -360,6 +492,33 @@ pub async fn submit_batch(
             .into_response();
     }
 
+    if let Some(rate_limiter) = &state.rate_limiter {
+        let request_count = submission.requests.len() as u64;
+        if !rate_limiter.can_ever_allow(request_count) {
+            return rate_limited_response(&request_id, 1);
+        }
+
+        match rate_limiter
+            .check_and_consume_requests(&client.client_id, request_count)
+            .await
+        {
+            Ok(decision) if decision.allowed => {}
+            Ok(decision) => {
+                return rate_limited_response(
+                    &request_id,
+                    decision.retry_after_seconds.unwrap_or(1),
+                );
+            }
+            Err(err) => {
+                eprintln!(
+                    "batch rate limiter unavailable for client {}: {err}",
+                    client.client_id
+                );
+                return rate_limit_unavailable_response(&request_id);
+            }
+        }
+    }
+
     match BatchRepository::new(state.db.clone())
         .enqueue_scoped(&client.client_id, &client.scope, &submission.requests)
         .await
@@ -412,11 +571,15 @@ pub async fn get_batch(
     }
 }
 
-pub fn spawn_workers(state: AppState) {
+pub fn spawn_workers(state: AppState) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut workers = Vec::with_capacity(state.batch_workers);
     for worker in 0..state.batch_workers {
         let state = state.clone();
-        tokio::spawn(async move { worker_loop(state, worker).await });
+        workers.push(tokio::spawn(async move {
+            worker_loop(state, worker).await;
+        }));
     }
+    workers
 }
 
 async fn worker_loop(state: AppState, worker: usize) {
@@ -498,6 +661,22 @@ async fn process_job(state: &AppState, repo: &BatchRepository, job: ClaimedJob) 
                 repo.fail(job.id, &format!("response could not be stored: {err}"))
                     .await
             }
+        },
+        Err(AppErrorKind::Overloaded {
+            retry_after_seconds,
+        }) => match repo
+            .defer_throttled(job.id, "overloaded", retry_after_seconds)
+            .await
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                eprintln!(
+                    "batch job {} exceeded the maximum provider throttle duration",
+                    job.id
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
         },
         Err(kind) if is_retryable(&kind) && job.attempts < MAX_ATTEMPTS => {
             let result = repo.requeue(job.id, kind.public_code()).await;
@@ -674,10 +853,3 @@ mod tests {
     }
 }
 
-/// Tests that start background workers or inspect the shared queue take this
-/// lock, so a running worker cannot claim another test's rows.
-#[cfg(test)]
-pub(crate) fn queue_test_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}

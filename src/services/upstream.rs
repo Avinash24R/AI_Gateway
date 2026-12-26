@@ -141,6 +141,7 @@ fn is_hosted_service(host: &str) -> bool {
 
 impl UpstreamConfig {
     /// Ollama (local or cloud). Kept for callers and tests that predate providers.
+    #[cfg(test)]
     pub fn new(base_url: &str, api_key: Option<&str>) -> Result<Self, String> {
         Self::with_provider(Provider::Ollama, base_url, api_key)
     }
@@ -193,19 +194,10 @@ impl UpstreamConfig {
         })
     }
 
+    #[cfg(test)]
     /// Full chat endpoint URL for this provider.
     pub fn chat_url(&self) -> String {
         format!("{}{}", self.base_url, self.provider.chat_path())
-    }
-
-    /// Reads provider, URL and key from the environment (see `*_from_env`).
-    pub fn from_env() -> Result<Self, String> {
-        let provider = provider_from_env()?;
-        Self::with_provider(
-            provider,
-            &base_url_from_env(provider),
-            api_key_from_env(provider).as_deref(),
-        )
     }
 
     pub fn uses_api_key(&self) -> bool {

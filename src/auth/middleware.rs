@@ -21,6 +21,7 @@ pub struct AuthenticatedClient {
     /// Authorization scope of the verified key. Never taken from the request.
     pub scope: String,
     /// Database key id (None for keys configured in the environment).
+    #[allow(dead_code)]
     pub key_id: Option<Uuid>,
 }
 

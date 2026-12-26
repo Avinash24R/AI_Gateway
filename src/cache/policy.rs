@@ -346,7 +346,7 @@ fn normalize_words(text: &str) -> String {
 
 fn has_word_term(normalized: &str, term: &str) -> bool {
     let term = normalize_words(term);
-    term.trim().len() > 0 && normalized.contains(&term)
+    !term.trim().is_empty() && normalized.contains(&term)
 }
 
 fn has_long_number(text: &str) -> bool {

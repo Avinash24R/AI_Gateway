@@ -18,14 +18,6 @@ use crate::{
     services::ollama::{AppState, create_app_with_state},
 };
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn app_module_builds() {
-        let _ = 1;
-    }
-}
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -136,7 +128,8 @@ async fn main() {
         }
     );
 
-    batch::spawn_workers(state.clone());
+    let batch_workers = batch::spawn_workers(state.clone());
+    let drain = state.drain.clone();
     let app = create_app_with_state(state);
 
     let bind_addr = get_optional_env("BIND_ADDR", "0.0.0.0:3421");
@@ -149,4 +142,23 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap();
+
+    for worker in &batch_workers {
+        worker.abort();
+    }
+    for worker in batch_workers {
+        let _ = worker.await;
+    }
+
+    if !drain.wait(std::time::Duration::from_secs(125)).await {
+        eprintln!("shutdown: some model calls finished without being recorded");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn app_module_builds() {
+        let _ = 1;
+    }
 }

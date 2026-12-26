@@ -1,7 +1,11 @@
 use crate::cache::conn::RedisConn;
 use redis::Script;
 
-use crate::rate_limit::token_bucket::RateLimitDecision;
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RateLimitDecision {
+    pub allowed: bool,
+    pub retry_after_seconds: Option<u64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
@@ -60,17 +64,38 @@ impl RateLimiter {
         }
     }
 
-    pub fn enabled(&self) -> bool {
-        self.config.enabled
-    }
-
     pub async fn check_and_consume(
         &self,
         client_id: &str,
     ) -> Result<RateLimitDecision, redis::RedisError> {
-        if !self.config.enabled {
+        self.check_and_consume_requests(client_id, 1).await
+    }
+
+    /// Returns whether the current bucket capacity could ever cover this
+    /// request count, even when the bucket is fully replenished.
+    pub fn can_ever_allow(&self, requests: u64) -> bool {
+        !self.config.enabled
+            || requests == 0
+            || self.config.cost_per_request.saturating_mul(requests) <= self.config.capacity
+    }
+
+    /// Atomically consumes the configured per-request cost multiplied by
+    /// `requests`, or consumes nothing when the bucket does not have enough.
+    pub async fn check_and_consume_requests(
+        &self,
+        client_id: &str,
+        requests: u64,
+    ) -> Result<RateLimitDecision, redis::RedisError> {
+        if !self.config.enabled || requests == 0 {
             return Ok(RateLimitDecision {
                 allowed: true,
+                retry_after_seconds: None,
+            });
+        }
+
+        if !self.can_ever_allow(requests) {
+            return Ok(RateLimitDecision {
+                allowed: false,
                 retry_after_seconds: None,
             });
         }
@@ -145,7 +170,7 @@ impl RateLimiter {
             .key(&key)
             .arg(self.config.capacity)
             .arg(self.config.refill_per_second)
-            .arg(self.config.cost_per_request)
+            .arg(self.config.cost_per_request.saturating_mul(requests))
             .arg(ttl)
             .invoke_async(&mut conn)
             .await?;
@@ -177,20 +202,66 @@ impl RateLimiter {
     }
 }
 
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn batch_capacity_check_accounts_for_per_request_cost() {
+        let client = redis::Client::open(crate::config::test_redis_url()).unwrap();
+        let limiter = RateLimiter::new(client, RateLimitConfig::new(true, 4, 1.0, 1));
+        assert!(limiter.can_ever_allow(4));
+        assert!(!limiter.can_ever_allow(5));
+
+        let disabled = RateLimiter::new(
+            redis::Client::open(crate::config::test_redis_url()).unwrap(),
+            RateLimitConfig::new(false, 4, 1.0, 1),
+        );
+        assert!(disabled.can_ever_allow(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn batch_request_charge_is_atomic() {
+        let client =
+            redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("Redis must be running for rate-limit integration tests");
+        let _: () = redis::cmd("DEL")
+            .arg("rate_limit:batch-atomic-client")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+
+        let limiter = RateLimiter::new(client, RateLimitConfig::new(true, 4, 0.000001, 1));
+        assert!(
+            limiter
+                .check_and_consume_requests("batch-atomic-client", 2)
+                .await
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            !limiter
+                .check_and_consume_requests("batch-atomic-client", 3)
+                .await
+                .unwrap()
+                .allowed
+        );
+        assert!(
+            limiter
+                .check_and_consume_requests("batch-atomic-client", 2)
+                .await
+                .unwrap()
+                .allowed
+        );
+    }
+
     #[tokio::test]
     async fn redis_client_isolation_works() {
-        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
+        let client =
+            redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()
@@ -219,7 +290,8 @@ mod tests {
 
     #[tokio::test]
     async fn redis_concurrent_requests_do_not_exceed_capacity() {
-        let client = redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
+        let client =
+            redis::Client::open(crate::config::test_redis_url()).expect("invalid Redis URL");
 
         let mut conn = client
             .get_multiplexed_async_connection()
