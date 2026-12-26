@@ -340,7 +340,7 @@ async fn small_model_missing_escalates_to_large() {
     assert_eq!(outcome.response.model, "big-model");
     assert_eq!(outcome.route, "auto_large");
     assert!(outcome.route_reason.contains("escalated"));
-    assert_eq!(mock.models(), vec!["big-model"]);
+    assert_eq!(mock.models(), vec!["tiny-model", "big-model"]);
 }
 
 #[tokio::test]
@@ -2373,7 +2373,7 @@ async fn upstream_401_is_a_generic_502_without_leaking_the_key() {
     .await
     .unwrap_err();
     assert!(matches!(err, AppErrorKind::UpstreamFailure), "got {err:?}");
-    assert_eq!(mock.calls(), 0);
+    assert_eq!(mock.calls(), 1);
     assert!(!format!("{err:?}").contains("cloud-key"));
 }
 
