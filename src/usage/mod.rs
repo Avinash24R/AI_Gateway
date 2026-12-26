@@ -113,14 +113,31 @@ async fn totals(pool: &PgPool, hours: u32, client: Option<&str>) -> Result<Total
     .await
 }
 
+#[derive(Clone, Copy)]
+enum BreakdownColumn {
+    Model,
+    Route,
+    ClientId,
+}
+
+impl BreakdownColumn {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Route => "route",
+            Self::ClientId => "client_id",
+        }
+    }
+}
+
 async fn breakdown(
     pool: &PgPool,
-    column: &'static str,
+    column: BreakdownColumn,
     hours: u32,
     client: Option<&str>,
 ) -> Result<Vec<Breakdown>, sqlx::Error> {
-    // `column` is one of three compile-time constants below, never user input.
-    debug_assert!(matches!(column, "model" | "route" | "client_id"));
+    // The enum restricts this interpolated identifier to known-safe columns.
+    let column = column.as_sql();
     let sql = format!(
         r#"
         SELECT
@@ -138,7 +155,7 @@ async fn breakdown(
         "#
     );
 
-    sqlx::query_as::<_, Breakdown>(&sql)
+    sqlx::query_as::<_, Breakdown>(sqlx::AssertSqlSafe(sql))
         .bind(hours as i32)
         .bind(client)
         .fetch_all(pool)
@@ -166,8 +183,8 @@ pub async fn client_usage(
 
     let (totals, by_model, by_route) = match tokio::try_join!(
         totals(&state.db, hours, id),
-        breakdown(&state.db, "model", hours, id),
-        breakdown(&state.db, "route", hours, id),
+        breakdown(&state.db, BreakdownColumn::Model, hours, id),
+        breakdown(&state.db, BreakdownColumn::Route, hours, id),
     ) {
         Ok(result) => result,
         Err(err) => return internal_error(request_id, err),
@@ -210,9 +227,9 @@ pub async fn admin_usage(
 
     let (totals, by_model, by_route, by_client) = match tokio::try_join!(
         totals(&state.db, hours, id),
-        breakdown(&state.db, "model", hours, id),
-        breakdown(&state.db, "route", hours, id),
-        breakdown(&state.db, "client_id", hours, id),
+        breakdown(&state.db, BreakdownColumn::Model, hours, id),
+        breakdown(&state.db, BreakdownColumn::Route, hours, id),
+        breakdown(&state.db, BreakdownColumn::ClientId, hours, id),
     ) {
         Ok(result) => result,
         Err(err) => return internal_error(request_id, err),

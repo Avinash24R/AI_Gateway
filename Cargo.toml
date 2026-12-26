@@ -16,14 +16,17 @@ tokio = {
 tower = "0.5.3"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 sqlx = {
-    version = "0.8",
+    version = "=0.9.1",
+    default-features = false,
     features = [
-        "runtime-tokio-rustls",
+        "runtime-tokio",
+        "tls-rustls",
         "postgres",
         "uuid",
         "chrono",
-        "migrate",
         "json",
+        "macros",
+        "migrate"
     ]
 }
 dotenvy = "0.15"

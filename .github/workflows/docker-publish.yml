@@ -10,8 +10,12 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
     runs-on: ubuntu-latest
+    needs: test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,4 +37,4 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/avinash24r/ai_gateway:latest
+          tags: ghcr.io/avinash24r/ai_gateway:${{ github.sha }} ghcr.io/avinash24r/ai_gateway:latest
