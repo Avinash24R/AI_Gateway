@@ -37,4 +37,6 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ghcr.io/avinash24r/ai_gateway:${{ github.sha }} ghcr.io/avinash24r/ai_gateway:latest
+          tags: |
+            ghcr.io/avinash24r/ai_gateway:${{ github.sha }}
+            ghcr.io/avinash24r/ai_gateway:latest
