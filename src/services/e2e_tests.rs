@@ -42,7 +42,9 @@ use crate::{
     },
 };
 
-const REDIS_URL: &str = "redis://127.0.0.1:6379/0";
+fn redis_url() -> String {
+    crate::config::test_redis_url()
+}
 
 #[derive(Clone, Default)]
 struct Mock {
@@ -226,7 +228,7 @@ fn test_embedder(url: &str) -> Embedder {
 }
 
 fn redis() -> redis::Client {
-    redis::Client::open(REDIS_URL).unwrap()
+    redis::Client::open(redis_url()).unwrap()
 }
 
 /// State wired to the mock, with every optional feature switched OFF so each

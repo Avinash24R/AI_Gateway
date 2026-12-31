@@ -83,7 +83,10 @@ pub fn extract_features(request: &ChatCompletionRequest) -> RequestFeatures {
     .filter(|marker| text.contains(**marker))
     .count();
 
-    let has_multi_part_task = instruction_count >= 3 || text.matches('?').count() >= 2;
+    let has_multi_part_task = instruction_count >= 3
+        || text.matches('?').count() >= 2
+        || text.contains("step by step")
+        || text.contains("compare options");
 
     RequestFeatures {
         approximate_tokens,
@@ -132,6 +135,13 @@ mod tests {
     #[test]
     fn detects_multiple_questions() {
         let req = request("What is Rust? Why is it fast? How does ownership work?");
+        let features = extract_features(&req);
+        assert!(features.has_multi_part_task);
+    }
+
+    #[test]
+    fn detects_stepwise_comparison_as_multi_part() {
+        let req = request("Analyze the trade-offs of this design step by step and compare options");
         let features = extract_features(&req);
         assert!(features.has_multi_part_task);
     }
