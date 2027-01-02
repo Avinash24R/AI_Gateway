@@ -596,6 +596,19 @@ impl UpstreamCall {
                     .state
                     .pricing
                     .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
+
+                // Record actual upstream token consumption
+                //regardless of whether the response is complete.
+                if let Some(budget) = &self.state.budget
+                    && let Err(err) = budget
+                        .record(&self.recorder.client_id, usage.total_tokens as u64)
+                        .await
+                {
+                    eprintln!(
+                        "token budget record failed for client {}: {err}",
+                        self.recorder.client_id
+                    );
+                }
                 let incomplete = !upstream.done
                     || upstream.done_reason.as_deref() == Some("length")
                     || upstream.message.content.trim().is_empty();
@@ -655,17 +668,6 @@ impl UpstreamCall {
                     }
                 }
                 self.lock.release().await;
-
-                if let Some(budget) = &self.state.budget
-                    && let Err(err) = budget
-                        .record(&self.recorder.client_id, usage.total_tokens as u64)
-                        .await
-                {
-                    eprintln!(
-                        "token budget record failed for client {}: {err}",
-                        self.recorder.client_id
-                    );
-                }
 
                 let mut row =
                     self.recorder

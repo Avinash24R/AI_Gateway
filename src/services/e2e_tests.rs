@@ -53,6 +53,8 @@ struct Mock {
     delay_ms: u64,
     empty_response: bool,
     truncated_response: bool,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
     /// `Authorization` header of every request the mock received.
     auth_seen: Arc<Mutex<Vec<Option<String>>>>,
     /// When non-zero, chat answers with this status instead of a completion.
@@ -106,8 +108,8 @@ async fn mock_chat(
         "message": { "role": "assistant", "content": if mock.empty_response { "".to_string() } else { format!("answer from {model}") } },
         "done": !mock.truncated_response,
         "done_reason": if mock.truncated_response { "length" } else { "stop" },
-        "prompt_eval_count": 100,
-        "eval_count": 50
+        "prompt_eval_count": mock.prompt_tokens.unwrap_or(100),
+        "eval_count": mock.completion_tokens.unwrap_or(50)
     }))
     .into_response()
 }
@@ -150,7 +152,11 @@ async fn mock_openai_chat(
                          "reasoning": "hidden chain of thought" },
             "finish_reason": if mock.truncated_response { "length" } else { "stop" }
         }],
-        "usage": { "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150 }
+        "usage": {
+            "prompt_tokens": mock.prompt_tokens.unwrap_or(100),
+            "completion_tokens": mock.completion_tokens.unwrap_or(50),
+            "total_tokens": mock.prompt_tokens.unwrap_or(100) + mock.completion_tokens.unwrap_or(50)
+        }
     }))
     .into_response()
 }
@@ -264,6 +270,13 @@ fn chat(model: &str, content: &str) -> ChatCompletionRequest {
 
 fn unique_client() -> String {
     format!("e2e-{}", Uuid::new_v4())
+}
+
+async fn budget_used(budget: &TokenBudget, client: &str) -> u64 {
+    match budget.check(client).await.unwrap() {
+        crate::budget::BudgetStatus::Available { used, .. }
+        | crate::budget::BudgetStatus::Exhausted { used, .. } => used,
+    }
 }
 
 async fn call(
@@ -512,7 +525,7 @@ async fn incomplete_and_truncated_provider_replies_are_not_cached() {
         let request = chat("tiny-model", &prompt);
         let cache_key = build_cache_key(&client, &request).unwrap();
 
-        let result = call(&state, &client, request).await;
+        let result = call(&state, &client, request.clone()).await;
         assert!(matches!(result, Err(AppErrorKind::UpstreamFailure)));
         assert!(state.drain.wait(Duration::from_secs(2)).await);
         let cached: Option<crate::models::chat::ChatResponse> = state
@@ -536,7 +549,92 @@ async fn incomplete_and_truncated_provider_replies_are_not_cached() {
         assert_eq!(accounting.2, 150);
         assert!(accounting.3 > 0.0, "billable usage must be accounted");
         assert_eq!(mock.calls(), 1);
+
+        let retry = call(&state, &client, request).await;
+        assert!(matches!(retry, Err(AppErrorKind::UpstreamFailure)));
+        assert_eq!(
+            mock.calls(),
+            2,
+            "an incomplete result must be fetched again"
+        );
     }
+}
+
+#[tokio::test]
+async fn incomplete_response_records_tokens_in_budget_and_failure_row() {
+    let (mut state, _) = base_state(Mock {
+        truncated_response: true,
+        prompt_tokens: Some(500),
+        completion_tokens: Some(1_000),
+        ..Mock::default()
+    })
+    .await;
+    state.cache = Some(RedisCache::new(redis(), 30));
+    let budget = TokenBudget::new(redis(), 10_000);
+    state.budget = Some(budget.clone());
+    let client = unique_client();
+
+    let result = call(
+        &state,
+        &client,
+        chat(
+            "tiny-model",
+            &format!("truncated output {}", Uuid::new_v4()),
+        ),
+    )
+    .await;
+    assert!(matches!(result, Err(AppErrorKind::UpstreamFailure)));
+    assert_eq!(budget_used(&budget, &client).await, 1_500);
+    assert!(state.drain.wait(Duration::from_secs(2)).await);
+
+    let record: (String, String, i32, i32, i32, f64) = sqlx::query_as(
+        "SELECT status, error_code, prompt_tokens, completion_tokens, total_tokens, cost_usd FROM chat_requests WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(record.0, "failed");
+    assert_eq!(record.1, "incomplete_upstream_response");
+    assert_eq!((record.2, record.3, record.4), (500, 1_000, 1_500));
+    assert!((record.5 - 0.000175).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn successful_response_records_budget_once() {
+    let (mut state, _) = base_state(Mock {
+        prompt_tokens: Some(500),
+        completion_tokens: Some(300),
+        ..Mock::default()
+    })
+    .await;
+    let budget = TokenBudget::new(redis(), 10_000);
+    state.budget = Some(budget.clone());
+    let client = unique_client();
+
+    call(
+        &state,
+        &client,
+        chat(
+            "tiny-model",
+            &format!("successful output {}", Uuid::new_v4()),
+        ),
+    )
+    .await
+    .expect("upstream response should succeed");
+
+    assert_eq!(budget_used(&budget, &client).await, 800);
+    assert!(state.drain.wait(Duration::from_secs(2)).await);
+    let record: (String, i32, i32, i32, f64) = sqlx::query_as(
+        "SELECT status, prompt_tokens, completion_tokens, total_tokens, cost_usd FROM chat_requests WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(record.0, "success");
+    assert_eq!((record.1, record.2, record.3), (500, 300, 800));
+    assert!((record.4 - 0.00007).abs() < 1e-12);
 }
 
 #[tokio::test]
