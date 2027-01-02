@@ -2,10 +2,10 @@
 //!
 //! Order of work (cheapest first, so most traffic never reaches a model):
 //! 1. route the model (`auto` -> small/large)
-//! 2. exact cache  3. semantic cache  4. daily token budget
-//! 5. single-flight lock so identical concurrent requests share one call
+//! 2. exact cache  3. semantic cache  4. single-flight lock
+//! 5. atomically reserve daily budget immediately before upstream dispatch
 //! 6. upstream call (escalating small -> large if the small model is missing)
-//! 7. store caches, record budget usage, persist cost and request metadata
+//! 7. durably settle usage, store complete responses, persist request metadata
 
 use std::{
     sync::Arc,
@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::{
-    budget::BudgetStatus,
+    budget::{BudgetReservation, DEFAULT_MAX_OUTPUT_TOKENS, ReservationResult},
     cache::{
         Flight, build_cache_key,
         policy::{CacheContext, CachePolicy, Eligibility},
@@ -39,6 +39,7 @@ use crate::{
 
 const DB_WRITE_GRACE: Duration = Duration::from_secs(10);
 const FOLLOWER_WAIT: Duration = Duration::from_secs(125);
+const PROMPT_MESSAGE_TOKEN_OVERHEAD: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -279,6 +280,20 @@ fn build_response(upstream: &OllamaChatResponse, completion_id: &str) -> ChatRes
             total_tokens: prompt_tokens + completion_tokens,
         },
     }
+}
+
+fn estimate_reservation_tokens(request: &ChatCompletionRequest) -> u64 {
+    let prompt_bytes = request.messages.iter().fold(0usize, |total, message| {
+        total
+            .saturating_add(message.content.len())
+            .saturating_add(PROMPT_MESSAGE_TOKEN_OVERHEAD)
+    });
+    u64::try_from(prompt_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::from(
+            request.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS),
+        ))
+        .max(1)
 }
 
 fn failure_code(outcome: &RetryOutcome) -> String {
@@ -558,6 +573,7 @@ struct UpstreamCall {
     guard: String,
     lock: LockGuard,
     completion_id: String,
+    reservation: Option<BudgetReservation>,
     slot: Option<(tokio::sync::OwnedSemaphorePermit, crate::metrics::InFlight)>,
 }
 
@@ -597,17 +613,51 @@ impl UpstreamCall {
                     .pricing
                     .baseline_cost_usd(usage.prompt_tokens, usage.completion_tokens);
 
-                // Record actual upstream token consumption
-                //regardless of whether the response is complete.
-                if let Some(budget) = &self.state.budget
-                    && let Err(err) = budget
-                        .record(&self.recorder.client_id, usage.total_tokens as u64)
-                        .await
-                {
-                    eprintln!(
-                        "token budget record failed for client {}: {err}",
-                        self.recorder.client_id
-                    );
+                // Persist billable usage before returning either success or an
+                // incomplete-response error. The reservation remains durable
+                // if settlement cannot be confirmed, so later requests cannot
+                // spend the same capacity again.
+                if let (Some(budget), Some(reservation)) = (&self.state.budget, &self.reservation) {
+                    let reported =
+                        upstream.prompt_eval_count.is_some() && upstream.eval_count.is_some();
+                    let tokens = if reported {
+                        usage.total_tokens as u64
+                    } else {
+                        reservation.reserved_tokens
+                    };
+                    let source = if reported {
+                        "provider_reported"
+                    } else {
+                        "conservative_estimate"
+                    };
+                    let settled = match budget.settle(reservation, tokens, source).await {
+                        Ok(done) => Ok(done),
+                        Err(first_error) => {
+                            eprintln!("usage settlement retry after database error: {first_error}");
+                            budget.settle(reservation, tokens, source).await
+                        }
+                    };
+                    if let Err(err) = settled {
+                        eprintln!(
+                            "durable usage settlement failed for client {}: {err}",
+                            self.recorder.client_id
+                        );
+                        self.lock
+                            .publish(&LeaderOutcome::from_kind(
+                                &AppErrorKind::InternalServerError,
+                            ))
+                            .await;
+                        self.lock.release().await;
+                        self.recorder
+                            .failure(
+                                &self.decision.model,
+                                self.decision.route,
+                                Some(self.completion_id),
+                                "usage_accounting_unavailable",
+                            )
+                            .await;
+                        return Err(AppErrorKind::InternalServerError);
+                    }
                 }
                 let incomplete = !upstream.done
                     || upstream.done_reason.as_deref() == Some("length")
@@ -615,7 +665,9 @@ impl UpstreamCall {
 
                 if incomplete {
                     let kind = AppErrorKind::UpstreamFailure;
-                    self.lock.publish(&LeaderOutcome::from_kind(&kind)).await;
+                    // This is a billable but unusable response, not a result
+                    // followers should reuse; release leadership so an
+                    // identical subsequent request can retry upstream.
                     self.lock.release().await;
                     self.recorder
                         .billable_failure(
@@ -693,6 +745,19 @@ impl UpstreamCall {
             }
             Err(outcome) => {
                 let kind = outcome.app_error_kind();
+                if let (Some(budget), Some(reservation)) = (&self.state.budget, &self.reservation) {
+                    let accounting = if kind == AppErrorKind::ModelUnavailable {
+                        budget.release(reservation).await
+                    } else {
+                        budget.mark_unknown(reservation).await
+                    };
+                    if let Err(err) = accounting {
+                        eprintln!(
+                            "could not resolve budget reservation {}: {err}",
+                            reservation.reservation_id
+                        );
+                    }
+                }
                 self.lock.publish(&LeaderOutcome::from_kind(&kind)).await;
                 self.lock.release().await;
                 self.recorder
@@ -736,12 +801,22 @@ async fn run_completion_inner(
     state: &AppState,
     client_id: &str,
     request_id: Uuid,
-    req: ChatCompletionRequest,
+    mut req: ChatCompletionRequest,
     origin: Origin,
     cache_ctx: &CacheContext,
 ) -> Result<CompletionOutcome, AppErrorKind> {
     // 1. Routing. From here on `req.model` is the *resolved* model, so cache
     //    keys are shared between `auto` and explicit requests for that model.
+    if let Some(budget) = &state.budget {
+        // A bounded output cap makes admission reservations meaningful even
+        // when clients omit max_tokens. Clamp larger caller values and forward
+        // the effective cap upstream so reservations remain bounded.
+        req.max_tokens = Some(
+            req.max_tokens
+                .unwrap_or(budget.max_output_tokens())
+                .min(budget.max_output_tokens()),
+        );
+    }
     let requested_model = req.model.clone();
     let decision = state.router.route(&req);
     let mut req = req;
@@ -823,25 +898,7 @@ async fn run_completion_inner(
         }
     }
 
-    // 4. Daily token budget (only requests that would reach a model count).
-    if let Some(budget) = &state.budget {
-        match budget.check(client_id).await {
-            Ok(BudgetStatus::Exhausted {
-                retry_after_seconds,
-                ..
-            }) => {
-                rec.failure(&decision.model, decision.route, None, "budget_exceeded")
-                    .await;
-                return Err(AppErrorKind::BudgetExceeded {
-                    retry_after_seconds,
-                });
-            }
-            Ok(BudgetStatus::Available { .. }) => {}
-            Err(err) => eprintln!("token budget check failed for client {client_id}: {err}"),
-        }
-    }
-
-    // 5. Single flight: identical in-flight requests wait for one upstream call.
+    // 4. Single flight: identical in-flight requests wait for one upstream call.
     if cacheable && let Some(cache) = &state.cache {
         match cache
             .follow::<ChatResponse, LeaderOutcome>(&cache_key, FOLLOWER_WAIT)
@@ -873,7 +930,7 @@ async fn run_completion_inner(
         }
     }
 
-    // 6. Upstream call, escalating from the small model when it is unavailable.
+    // 5. Upstream call, escalating from the small model when it is unavailable.
     let completion_id = format!("chat.completion-{}", Uuid::new_v4());
 
     let slot = match acquire_inference_slot(state, origin).await {
@@ -885,6 +942,45 @@ async fn run_completion_inner(
                 .await;
             return Err(kind);
         }
+    };
+
+    let reservation = if let Some(budget) = &state.budget {
+        let tokens = estimate_reservation_tokens(&req);
+        match budget.reserve(client_id, request_id, tokens).await {
+            Ok(ReservationResult::Reserved(reservation)) => Some(reservation),
+            Ok(ReservationResult::Exhausted {
+                retry_after_seconds,
+            }) => {
+                drop(slot);
+                let kind = AppErrorKind::BudgetExceeded {
+                    retry_after_seconds,
+                };
+                lock.publish(&LeaderOutcome::from_kind(&kind)).await;
+                lock.release().await;
+                rec.failure(&decision.model, decision.route, None, "budget_exceeded")
+                    .await;
+                return Err(kind);
+            }
+            Err(err) => {
+                drop(slot);
+                eprintln!("durable token budget reservation failed: {err}");
+                lock.publish(&LeaderOutcome::from_kind(
+                    &AppErrorKind::InternalServerError,
+                ))
+                .await;
+                lock.release().await;
+                rec.failure(
+                    &decision.model,
+                    decision.route,
+                    None,
+                    "budget_accounting_unavailable",
+                )
+                .await;
+                return Err(AppErrorKind::InternalServerError);
+            }
+        }
+    } else {
+        None
     };
 
     let call = UpstreamCall {
@@ -900,6 +996,7 @@ async fn run_completion_inner(
         guard,
         lock,
         completion_id,
+        reservation,
         slot: Some(slot),
     };
     let background_guard = state.drain.guard();

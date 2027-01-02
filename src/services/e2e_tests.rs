@@ -53,6 +53,7 @@ struct Mock {
     delay_ms: u64,
     empty_response: bool,
     truncated_response: bool,
+    missing_usage: bool,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     /// `Authorization` header of every request the mock received.
@@ -108,8 +109,8 @@ async fn mock_chat(
         "message": { "role": "assistant", "content": if mock.empty_response { "".to_string() } else { format!("answer from {model}") } },
         "done": !mock.truncated_response,
         "done_reason": if mock.truncated_response { "length" } else { "stop" },
-        "prompt_eval_count": mock.prompt_tokens.unwrap_or(100),
-        "eval_count": mock.completion_tokens.unwrap_or(50)
+        "prompt_eval_count": if mock.missing_usage { Value::Null } else { json!(mock.prompt_tokens.unwrap_or(100)) },
+        "eval_count": if mock.missing_usage { Value::Null } else { json!(mock.completion_tokens.unwrap_or(50)) }
     }))
     .into_response()
 }
@@ -570,7 +571,7 @@ async fn incomplete_response_records_tokens_in_budget_and_failure_row() {
     })
     .await;
     state.cache = Some(RedisCache::new(redis(), 30));
-    let budget = TokenBudget::new(redis(), 10_000);
+    let budget = TokenBudget::new(state.db.clone(), 10_000);
     state.budget = Some(budget.clone());
     let client = unique_client();
 
@@ -598,6 +599,14 @@ async fn incomplete_response_records_tokens_in_budget_and_failure_row() {
     assert_eq!(record.1, "incomplete_upstream_response");
     assert_eq!((record.2, record.3, record.4), (500, 1_000, 1_500));
     assert!((record.5 - 0.000175).abs() < 1e-12);
+    let event: (i64, String) = sqlx::query_as(
+        "SELECT tokens, usage_source FROM usage_events WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(event, (1_500, "provider_reported".to_string()));
 }
 
 #[tokio::test]
@@ -608,7 +617,7 @@ async fn successful_response_records_budget_once() {
         ..Mock::default()
     })
     .await;
-    let budget = TokenBudget::new(redis(), 10_000);
+    let budget = TokenBudget::new(state.db.clone(), 10_000);
     state.budget = Some(budget.clone());
     let client = unique_client();
 
@@ -635,6 +644,45 @@ async fn successful_response_records_budget_once() {
     assert_eq!(record.0, "success");
     assert_eq!((record.1, record.2, record.3), (500, 300, 800));
     assert!((record.4 - 0.00007).abs() < 1e-12);
+    let event: (i64, String) = sqlx::query_as(
+        "SELECT tokens, usage_source FROM usage_events WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(event, (800, "provider_reported".to_string()));
+}
+
+#[tokio::test]
+async fn missing_provider_usage_is_charged_at_reserved_estimate() {
+    let (mut state, _) = base_state(Mock {
+        missing_usage: true,
+        ..Mock::default()
+    })
+    .await;
+    let budget = TokenBudget::new(state.db.clone(), 10_000);
+    state.budget = Some(budget.clone());
+    let client = unique_client();
+    let prompt = format!("usage metadata missing {}", Uuid::new_v4());
+    let mut request = chat("tiny-model", &prompt);
+    request.max_tokens = Some(40);
+    let expected_reserved = prompt.len() as u64 + 16 + 40;
+
+    call(&state, &client, request)
+        .await
+        .expect("a valid completion without usage should still return");
+
+    assert_eq!(budget_used(&budget, &client).await, expected_reserved);
+    let event: (i64, String) = sqlx::query_as(
+        "SELECT tokens, usage_source FROM usage_events WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&client)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(event.0 as u64, expected_reserved);
+    assert_eq!(event.1, "conservative_estimate");
 }
 
 #[tokio::test]
@@ -781,21 +829,28 @@ async fn semantic_cache_fails_open_when_embeddings_are_down() {
 
 #[tokio::test]
 async fn budget_blocks_model_calls_but_not_cache_hits() {
-    let (mut state, mock) = base_state(Mock::default()).await;
+    let (mut state, mock) = base_state(Mock {
+        prompt_tokens: Some(20),
+        completion_tokens: Some(30),
+        ..Mock::default()
+    })
+    .await;
     state.cache = Some(RedisCache::new(redis(), 30));
-    state.budget = Some(TokenBudget::new(redis(), 100)); // each mock call uses 150 tokens
+    state.budget = Some(TokenBudget::new(state.db.clone(), 100)); // each mock call uses 50 tokens
     let client = unique_client();
     let first_prompt = format!("first question {}", Uuid::new_v4());
 
-    call(&state, &client, chat("auto", &first_prompt))
+    let mut first_request = chat("auto", &first_prompt);
+    first_request.max_tokens = Some(25);
+    call(&state, &client, first_request.clone())
         .await
         .expect("under budget");
 
-    let blocked = call(
-        &state,
-        &client,
-        chat("auto", &format!("second question {}", Uuid::new_v4())),
-    )
+    let blocked = call(&state, &client, {
+        let mut request = chat("auto", &format!("second question {}", Uuid::new_v4()));
+        request.max_tokens = Some(25);
+        request
+    })
     .await;
     assert!(
         matches!(blocked, Err(AppErrorKind::BudgetExceeded { retry_after_seconds }) if retry_after_seconds >= 1)
@@ -806,19 +861,15 @@ async fn budget_blocks_model_calls_but_not_cache_hits() {
         "the blocked request never reached the model"
     );
 
-    let cached = call(&state, &client, chat("auto", &first_prompt))
+    let cached = call(&state, &client, first_request)
         .await
         .expect("cache hits are free");
     assert_eq!(cached.served_by, ServedBy::ExactCache);
 
     // Budgets are per client.
-    call(
-        &state,
-        &unique_client(),
-        chat("auto", &format!("third question {}", Uuid::new_v4())),
-    )
-    .await
-    .unwrap();
+    let mut third_request = chat("auto", &format!("third question {}", Uuid::new_v4()));
+    third_request.max_tokens = Some(25);
+    call(&state, &unique_client(), third_request).await.unwrap();
 }
 
 #[tokio::test]

@@ -96,10 +96,29 @@ async fn totals(pool: &PgPool, hours: u32, client: Option<&str>) -> Result<Total
             COUNT(*) FILTER (WHERE cache_layer = 'exact')::BIGINT AS exact_hits,
             COUNT(*) FILTER (WHERE cache_layer = 'semantic')::BIGINT AS semantic_hits,
             COUNT(*) FILTER (WHERE status = 'failed')::BIGINT AS failed,
-            COALESCE(SUM(total_tokens) FILTER (WHERE status = 'success'), 0)::BIGINT AS tokens_served,
+            (
+                COALESCE((
+                    SELECT SUM(event.tokens)
+                    FROM usage_events event
+                    WHERE event.created_at >= NOW() - make_interval(hours => $1)
+                      AND ($2::TEXT IS NULL OR event.client_id = $2)
+                ), 0)
+                +
+                COALESCE((
+                    SELECT SUM(request.total_tokens)
+                    FROM chat_requests request
+                    WHERE request.created_at >= NOW() - make_interval(hours => $1)
+                      AND ($2::TEXT IS NULL OR request.client_id = $2)
+                      AND request.status IN ('success', 'failed', 'cache_hit')
+                      AND NOT EXISTS (
+                          SELECT 1 FROM usage_events event
+                          WHERE event.request_id = request.request_id
+                      )
+                ), 0)
+            )::BIGINT AS tokens_served,
             COALESCE(SUM(total_tokens) FILTER (WHERE status = 'cache_hit'), 0)::BIGINT AS tokens_avoided,
             COALESCE(SUM(cost_usd), 0)::DOUBLE PRECISION AS cost_usd,
-            COALESCE(SUM(baseline_cost_usd) FILTER (WHERE status IN ('success', 'cache_hit')), 0)::DOUBLE PRECISION AS baseline_cost_usd,
+            COALESCE(SUM(baseline_cost_usd) FILTER (WHERE status IN ('success', 'failed', 'cache_hit')), 0)::DOUBLE PRECISION AS baseline_cost_usd,
             (AVG(latency_ms) FILTER (WHERE status = 'cache_hit'))::DOUBLE PRECISION AS avg_latency_hit_ms,
             (AVG(latency_ms) FILTER (WHERE status = 'success'))::DOUBLE PRECISION AS avg_latency_upstream_ms
         FROM chat_requests
@@ -141,15 +160,23 @@ async fn breakdown(
     let sql = format!(
         r#"
         SELECT
-            {column} AS key,
-            COUNT(*)::BIGINT AS requests,
-            COALESCE(SUM(total_tokens), 0)::BIGINT AS tokens,
-            COALESCE(SUM(cost_usd), 0)::DOUBLE PRECISION AS cost_usd,
-            COALESCE(SUM(baseline_cost_usd), 0)::DOUBLE PRECISION AS baseline_cost_usd
-        FROM chat_requests
-        WHERE status IN ('success', 'cache_hit')
-          AND created_at >= NOW() - make_interval(hours => $1)
-          AND ($2::TEXT IS NULL OR client_id = $2)
+            cr.{column} AS key,
+            COUNT(*) FILTER (WHERE cr.status IN ('success', 'cache_hit'))::BIGINT AS requests,
+            COALESCE(SUM(CASE
+                WHEN cr.status = 'cache_hit' THEN cr.total_tokens
+                ELSE COALESCE(usage.tokens, cr.total_tokens)
+            END), 0)::BIGINT AS tokens,
+            COALESCE(SUM(cr.cost_usd), 0)::DOUBLE PRECISION AS cost_usd,
+            COALESCE(SUM(cr.baseline_cost_usd), 0)::DOUBLE PRECISION AS baseline_cost_usd
+        FROM chat_requests cr
+        LEFT JOIN (
+            SELECT request_id, SUM(tokens)::BIGINT AS tokens
+            FROM usage_events
+            GROUP BY request_id
+        ) usage ON usage.request_id = cr.request_id
+        WHERE cr.status IN ('success', 'failed', 'cache_hit')
+          AND cr.created_at >= NOW() - make_interval(hours => $1)
+          AND ($2::TEXT IS NULL OR cr.client_id = $2)
         GROUP BY {column}
         ORDER BY requests DESC
         "#

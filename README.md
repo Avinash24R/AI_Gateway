@@ -26,7 +26,7 @@ POST /v1/batches ─▶ Postgres queue ─▶ bounded background workers ─▶ 
 | **Semantic cache** | Similar questions reuse an answer. Only the last user turn is compared; the system prompt/history must match exactly; numbers/IDs must match exactly; per-client | `src/cache/semantic.rs` |
 | **Safe caching policy (TIRAC)** | `CACHE_POLICY=tirac`: HMAC-keyed tenant-isolated cache keys, per-tenant invalidation (`POST /v1/cache/invalidate`), eligibility rules (cacheable / exact-only / non-cacheable), stricter threshold + shorter TTL for pricing questions, optional `x-cache-scope` and `x-context-version` headers. Production default is `tirac`; trusted per-key scopes, hashed revocable DB keys, conservative eligibility rules. See `docs/SECURITY_HARDENING_AND_COST_IMPACT.md` | `src/cache/policy.rs` |
 | **Model router** | `"model": "auto"` scores prompt complexity (length, code, reasoning words, turns, requested output) and picks a small or large model; escalates if the small model is missing | `src/router/` |
-| **Token budgets** | Per-client daily token cap, cache hits are free | `src/budget/` |
+| **Token budgets** | PostgreSQL-backed per-client daily reservations; atomic admission prevents concurrent overspend, durable idempotent usage events settle each reservation, and cache hits are free | `src/budget/` |
 | **Rate limiting** | Redis token bucket per client | `src/rate_limit/` |
 | **Async batch lane** | `POST /v1/batches` queues up to 50 prompts in Postgres; `SKIP LOCKED` workers with a fixed concurrency process them | `src/batch/` |
 | **Cost accounting** | Every request stores model, route, cache layer, tokens, cost and the cost it *would* have had on the baseline model | `src/usage/`, `src/cost/` |
@@ -105,3 +105,4 @@ See [`DEPLOY.md`](DEPLOY.md) (Oracle Cloud free tier, HTTPS with Caddy, GitHub A
 ## Configuration
 
 Every setting is an environment variable; `.env.example` lists them all with comments.
+When `DAILY_TOKEN_BUDGET` is enabled, `DAILY_TOKEN_BUDGET_MAX_OUTPUT_TOKENS` (default `2048`) caps the effective `max_tokens` for budgeted requests. Prompt reservation uses UTF-8 byte length plus per-message overhead; provider-reported usage replaces the reservation at settlement. If usage is missing, the conservative reservation is charged. PostgreSQL is the source of truth for both reservations and usage events, so an accounting database error fails closed before dispatch or leaves capacity reserved after dispatch.

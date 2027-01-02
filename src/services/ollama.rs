@@ -22,7 +22,7 @@ use crate::{
         middleware::{AuthenticatedClient, admin_middleware, auth_middleware},
     },
     batch,
-    budget::TokenBudget,
+    budget::{DEFAULT_MAX_OUTPUT_TOKENS, TokenBudget},
     cache::{
         RedisCache, SemanticCache,
         policy::{self, CacheContext, CachePolicy, RequestedMode, TiracPolicy},
@@ -303,15 +303,21 @@ fn build_policy(cache_enabled: bool) -> Result<CachePolicy, String> {
     }
 }
 
-fn build_budget() -> Result<Option<TokenBudget>, String> {
+fn build_budget(db: PgPool) -> Result<Option<TokenBudget>, String> {
     let daily_limit: u64 = env_parse("DAILY_TOKEN_BUDGET", 0)?;
     if daily_limit == 0 {
         return Ok(None);
     }
-    Ok(Some(TokenBudget::new(
-        redis_client_for("DAILY_TOKEN_BUDGET")?,
-        daily_limit,
-    )))
+    let max_output_tokens: u32 = env_parse(
+        "DAILY_TOKEN_BUDGET_MAX_OUTPUT_TOKENS",
+        DEFAULT_MAX_OUTPUT_TOKENS,
+    )?;
+    if max_output_tokens == 0 {
+        return Err("DAILY_TOKEN_BUDGET_MAX_OUTPUT_TOKENS must be greater than zero".to_string());
+    }
+    Ok(Some(
+        TokenBudget::new(db, daily_limit).with_max_output_tokens(max_output_tokens),
+    ))
 }
 
 impl AppState {
@@ -345,6 +351,7 @@ impl AppState {
         }
         let cache = build_cache()?;
         let policy = build_policy(cache.is_some())?;
+        let budget = build_budget(db.clone())?;
 
         Ok(Self {
             client,
@@ -359,7 +366,7 @@ impl AppState {
             pricing,
             semantic,
             embedder,
-            budget: build_budget()?,
+            budget,
             batch_workers: env_parse("BATCH_WORKERS", 1)?,
             policy,
             inflight: Arc::new(Semaphore::new(max_inflight)),

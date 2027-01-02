@@ -1,18 +1,34 @@
 //! Per-client daily token budgets.
 //!
-//! Usage is counted in Redis per UTC day. The check happens *before* an
-//! upstream call and usage is recorded *after* it, so concurrent in-flight
-//! requests can overshoot the limit slightly (a soft cap). Cache hits never
-//! consume budget because they never reach a model.
+//! PostgreSQL stores daily committed usage, reservations, and idempotent usage
+//! events. Reservation updates are atomic, so concurrent requests cannot each
+//! spend the same remaining capacity. Cache hits never reserve budget.
 
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
 
-use crate::cache::conn::RedisConn;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 2_048;
 
 #[derive(Clone)]
 pub struct TokenBudget {
-    client: RedisConn,
+    db: PgPool,
     daily_limit: u64,
+    max_output_tokens: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BudgetReservation {
+    pub attempt_id: Uuid,
+    pub reservation_id: Uuid,
+    pub event_id: Uuid,
+    pub reserved_tokens: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum ReservationResult {
+    Reserved(BudgetReservation),
+    Exhausted { retry_after_seconds: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,27 +45,41 @@ pub enum BudgetStatus {
 }
 
 impl TokenBudget {
-    pub fn new(client: redis::Client, daily_limit: u64) -> Self {
+    pub fn new(db: PgPool, daily_limit: u64) -> Self {
         assert!(
             daily_limit > 0,
             "daily token budget must be greater than zero"
         );
+        assert!(
+            daily_limit <= i64::MAX as u64,
+            "daily token budget exceeds PostgreSQL BIGINT range"
+        );
         Self {
-            client: RedisConn::new(client),
+            db,
             daily_limit,
+            max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
         }
+    }
+
+    pub fn with_max_output_tokens(mut self, max_output_tokens: u32) -> Self {
+        assert!(
+            max_output_tokens > 0,
+            "budgeted output-token cap must be positive"
+        );
+        self.max_output_tokens = max_output_tokens;
+        self
+    }
+
+    pub fn max_output_tokens(&self) -> u32 {
+        self.max_output_tokens
     }
 
     pub fn daily_limit(&self) -> u64 {
         self.daily_limit
     }
 
-    fn key(client_id: &str, day: &str) -> String {
-        format!("budget:{client_id}:{day}")
-    }
-
-    fn today() -> String {
-        Utc::now().format("%Y%m%d").to_string()
+    fn today() -> NaiveDate {
+        Utc::now().date_naive()
     }
 
     fn seconds_until_utc_midnight() -> u64 {
@@ -62,13 +92,17 @@ impl TokenBudget {
         (midnight - now).num_seconds().max(1) as u64
     }
 
-    pub async fn check(&self, client_id: &str) -> redis::RedisResult<BudgetStatus> {
-        let mut conn = self.client.get().await?;
-        let used: Option<u64> = redis::cmd("GET")
-            .arg(Self::key(client_id, &Self::today()))
-            .query_async(&mut conn)
-            .await?;
-        let used = used.unwrap_or(0);
+    pub async fn check(&self, client_id: &str) -> Result<BudgetStatus, sqlx::Error> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT used_tokens, reserved_tokens FROM token_budget_daily WHERE client_id = $1 AND budget_date = $2",
+        )
+        .bind(client_id)
+        .bind(Self::today())
+        .fetch_optional(&self.db)
+        .await?;
+        let used = row.map_or(0, |(used, reserved)| {
+            used.saturating_add(reserved).max(0) as u64
+        });
 
         Ok(if used >= self.daily_limit {
             BudgetStatus::Exhausted {
@@ -84,26 +118,210 @@ impl TokenBudget {
         })
     }
 
-    pub async fn record(&self, client_id: &str, tokens: u64) -> redis::RedisResult<u64> {
-        if tokens == 0 {
-            return Ok(0);
+    pub async fn reserve(
+        &self,
+        client_id: &str,
+        request_id: Uuid,
+        tokens: u64,
+    ) -> Result<ReservationResult, sqlx::Error> {
+        self.reconcile_stale_reservations(client_id).await?;
+        let tokens = i64::try_from(tokens).map_err(|_| {
+            sqlx::Error::Protocol("token reservation exceeds PostgreSQL BIGINT range".into())
+        })?;
+        if tokens <= 0 {
+            return Err(sqlx::Error::Protocol(
+                "token reservation must be positive".into(),
+            ));
+        }
+        let day = Self::today();
+        let reservation = BudgetReservation {
+            attempt_id: Uuid::new_v4(),
+            reservation_id: Uuid::new_v4(),
+            event_id: Uuid::new_v4(),
+            reserved_tokens: tokens as u64,
+        };
+        let mut tx = self.db.begin().await?;
+        sqlx::query(
+            "INSERT INTO token_budget_daily (client_id, budget_date) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(client_id)
+        .bind(day)
+        .execute(&mut *tx)
+        .await?;
+
+        let admitted: Option<i64> = sqlx::query_scalar(
+            "UPDATE token_budget_daily SET reserved_tokens = reserved_tokens + $3 WHERE client_id = $1 AND budget_date = $2 AND used_tokens + reserved_tokens + $3 <= $4 RETURNING reserved_tokens",
+        )
+        .bind(client_id)
+        .bind(day)
+        .bind(tokens)
+        .bind(self.daily_limit as i64)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if admitted.is_none() {
+            tx.rollback().await?;
+            return Ok(ReservationResult::Exhausted {
+                retry_after_seconds: Self::seconds_until_utc_midnight(),
+            });
         }
 
-        let mut conn = self.client.get().await?;
-        let key = Self::key(client_id, &Self::today());
-        let (total,): (u64,) = redis::pipe()
-            .atomic()
-            .cmd("INCRBY")
-            .arg(&key)
-            .arg(tokens)
-            .cmd("EXPIRE")
-            .arg(&key)
-            .arg(60 * 60 * 48)
-            .ignore()
-            .query_async(&mut conn)
-            .await?;
+        sqlx::query(
+            "INSERT INTO budget_reservations (reservation_id, attempt_id, event_id, request_id, client_id, budget_date, reserved_tokens) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(reservation.reservation_id)
+        .bind(reservation.attempt_id)
+        .bind(reservation.event_id)
+        .bind(request_id)
+        .bind(client_id)
+        .bind(day)
+        .bind(tokens)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ReservationResult::Reserved(reservation))
+    }
 
-        Ok(total)
+    /// Recover reservations left unresolved by a process crash or database
+    /// outage. After the upstream deadline has long passed, charge the full
+    /// conservative reservation once and release its held capacity.
+    async fn reconcile_stale_reservations(&self, client_id: &str) -> Result<(), sqlx::Error> {
+        let stale: Vec<(Uuid, Uuid, Uuid, i64)> = sqlx::query_as(
+            "SELECT reservation_id, attempt_id, event_id, reserved_tokens FROM budget_reservations WHERE client_id = $1 AND status IN ('reserved', 'unknown') AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at",
+        )
+        .bind(client_id)
+        .fetch_all(&self.db)
+        .await?;
+        for (reservation_id, attempt_id, event_id, reserved_tokens) in stale {
+            let reservation = BudgetReservation {
+                attempt_id,
+                reservation_id,
+                event_id,
+                reserved_tokens: reserved_tokens as u64,
+            };
+            self.settle(
+                &reservation,
+                reservation.reserved_tokens,
+                "conservative_estimate",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Atomically writes one durable usage event and settles its reservation.
+    /// Repeating the same settlement is a no-op because each reservation/event
+    /// can transition from reserved to settled only once.
+    pub async fn settle(
+        &self,
+        reservation: &BudgetReservation,
+        tokens: u64,
+        usage_source: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let tokens = i64::try_from(tokens).map_err(|_| {
+            sqlx::Error::Protocol("recorded token count exceeds PostgreSQL BIGINT range".into())
+        })?;
+        if tokens < 0 {
+            return Err(sqlx::Error::Protocol(
+                "recorded tokens cannot be negative".into(),
+            ));
+        }
+        let mut tx = self.db.begin().await?;
+        let row: Option<(Uuid, Uuid, Uuid, String, NaiveDate, i64, String)> = sqlx::query_as(
+            "SELECT attempt_id, event_id, request_id, client_id, budget_date, reserved_tokens, status FROM budget_reservations WHERE reservation_id = $1 FOR UPDATE",
+        )
+        .bind(reservation.reservation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((attempt_id, event_id, request_id, client_id, day, reserved, status)) = row else {
+            return Err(sqlx::Error::RowNotFound);
+        };
+        if status != "reserved" && status != "unknown" {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        let inserted: Option<Uuid> = sqlx::query_scalar(
+            "INSERT INTO usage_events (event_id, reservation_id, attempt_id, request_id, client_id, budget_date, tokens, usage_source) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (event_id) DO NOTHING RETURNING event_id",
+        )
+        .bind(event_id)
+        .bind(reservation.reservation_id)
+        .bind(attempt_id)
+        .bind(request_id)
+        .bind(&client_id)
+        .bind(day)
+        .bind(tokens)
+        .bind(usage_source)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if inserted.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            "UPDATE token_budget_daily SET reserved_tokens = reserved_tokens - $3, used_tokens = used_tokens + $4 WHERE client_id = $1 AND budget_date = $2",
+        )
+        .bind(&client_id)
+        .bind(day)
+        .bind(reserved)
+        .bind(tokens)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE budget_reservations SET status = 'settled', actual_tokens = $2, settled_at = NOW() WHERE reservation_id = $1",
+        )
+        .bind(reservation.reservation_id)
+        .bind(tokens)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Keep a potentially billable attempt's capacity reserved until its usage
+    /// can be reconciled after an upstream disconnect or missing usage report.
+    pub async fn mark_unknown(&self, reservation: &BudgetReservation) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE budget_reservations SET status = 'unknown' WHERE reservation_id = $1 AND status = 'reserved'",
+        )
+        .bind(reservation.reservation_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Release capacity only when the upstream definitively rejected the
+    /// model before generation (currently model-not-found).
+    pub async fn release(&self, reservation: &BudgetReservation) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        let row: Option<(String, NaiveDate, i64, String)> = sqlx::query_as(
+            "SELECT client_id, budget_date, reserved_tokens, status FROM budget_reservations WHERE reservation_id = $1 FOR UPDATE",
+        )
+        .bind(reservation.reservation_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((client_id, day, reserved, status)) = row else {
+            return Err(sqlx::Error::RowNotFound);
+        };
+        if status != "reserved" && status != "unknown" {
+            tx.rollback().await?;
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE token_budget_daily SET reserved_tokens = reserved_tokens - $3 WHERE client_id = $1 AND budget_date = $2",
+        )
+        .bind(client_id)
+        .bind(day)
+        .bind(reserved)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE budget_reservations SET status = 'released' WHERE reservation_id = $1")
+            .bind(reservation.reservation_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 }
 
@@ -111,41 +329,48 @@ impl TokenBudget {
 mod tests {
     use super::*;
 
-    fn budget(limit: u64) -> TokenBudget {
-        TokenBudget::new(
-            redis::Client::open(crate::config::test_redis_url()).unwrap(),
-            limit,
-        )
-    }
-
-    async fn reset(client_id: &str) {
-        let client = redis::Client::open(crate::config::test_redis_url()).unwrap();
-        let mut conn = client.get_multiplexed_async_connection().await.unwrap();
-        let _: () = redis::cmd("DEL")
-            .arg(TokenBudget::key(client_id, &TokenBudget::today()))
-            .query_async(&mut conn)
-            .await
-            .unwrap();
+    async fn budget(limit: u64) -> TokenBudget {
+        TokenBudget::new(crate::config::test_database_pool().await, limit)
     }
 
     #[tokio::test]
     async fn budget_is_available_until_limit_is_reached() {
-        reset("budget-test-a").await;
-        let budget = budget(100);
+        let client = format!("budget-test-{}", Uuid::new_v4());
+        let budget = budget(100).await;
 
         assert!(matches!(
-            budget.check("budget-test-a").await.unwrap(),
+            budget.check(&client).await.unwrap(),
             BudgetStatus::Available { used: 0, .. }
         ));
 
-        budget.record("budget-test-a", 60).await.unwrap();
+        let ReservationResult::Reserved(first) =
+            budget.reserve(&client, Uuid::new_v4(), 60).await.unwrap()
+        else {
+            panic!("first reservation should be admitted");
+        };
+        assert!(
+            budget
+                .settle(&first, 60, "provider_reported")
+                .await
+                .unwrap()
+        );
         assert!(matches!(
-            budget.check("budget-test-a").await.unwrap(),
+            budget.check(&client).await.unwrap(),
             BudgetStatus::Available { used: 60, .. }
         ));
 
-        budget.record("budget-test-a", 40).await.unwrap();
-        match budget.check("budget-test-a").await.unwrap() {
+        let ReservationResult::Reserved(second) =
+            budget.reserve(&client, Uuid::new_v4(), 40).await.unwrap()
+        else {
+            panic!("second reservation should be admitted");
+        };
+        assert!(
+            budget
+                .settle(&second, 40, "provider_reported")
+                .await
+                .unwrap()
+        );
+        match budget.check(&client).await.unwrap() {
             BudgetStatus::Exhausted {
                 used,
                 retry_after_seconds,
@@ -160,19 +385,103 @@ mod tests {
 
     #[tokio::test]
     async fn budgets_are_isolated_per_client() {
-        reset("budget-test-b").await;
-        reset("budget-test-c").await;
-        let budget = budget(10);
-
-        budget.record("budget-test-b", 50).await.unwrap();
+        let budget = budget(10).await;
+        let client_a = format!("budget-test-{}", Uuid::new_v4());
+        let client_b = format!("budget-test-{}", Uuid::new_v4());
+        let ReservationResult::Reserved(reservation) =
+            budget.reserve(&client_a, Uuid::new_v4(), 10).await.unwrap()
+        else {
+            panic!("reservation should be admitted");
+        };
+        budget
+            .settle(&reservation, 10, "provider_reported")
+            .await
+            .unwrap();
 
         assert!(matches!(
-            budget.check("budget-test-b").await.unwrap(),
+            budget.check(&client_a).await.unwrap(),
             BudgetStatus::Exhausted { .. }
         ));
         assert!(matches!(
-            budget.check("budget-test-c").await.unwrap(),
+            budget.check(&client_b).await.unwrap(),
             BudgetStatus::Available { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_reservations_cannot_overspend_remaining_budget() {
+        let budget = budget(100).await;
+        let client = format!("budget-test-{}", Uuid::new_v4());
+        let first = budget.clone();
+        let second = budget.clone();
+        let (a, b) = tokio::join!(
+            first.reserve(&client, Uuid::new_v4(), 60),
+            second.reserve(&client, Uuid::new_v4(), 60),
+        );
+        let admitted = [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter(|result| matches!(result, ReservationResult::Reserved(_)))
+            .count();
+        assert_eq!(admitted, 1);
+    }
+
+    #[tokio::test]
+    async fn settling_the_same_usage_event_twice_only_counts_once() {
+        let budget = budget(100).await;
+        let client = format!("budget-test-{}", Uuid::new_v4());
+        let ReservationResult::Reserved(reservation) =
+            budget.reserve(&client, Uuid::new_v4(), 80).await.unwrap()
+        else {
+            panic!("reservation should be admitted");
+        };
+
+        assert!(
+            budget
+                .settle(&reservation, 30, "provider_reported")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !budget
+                .settle(&reservation, 30, "provider_reported")
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            budget.check(&client).await.unwrap(),
+            BudgetStatus::Available { used: 30, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_usage_keeps_capacity_reserved_until_reconciliation() {
+        let budget = budget(100).await;
+        let client = format!("budget-test-{}", Uuid::new_v4());
+        let ReservationResult::Reserved(reservation) =
+            budget.reserve(&client, Uuid::new_v4(), 80).await.unwrap()
+        else {
+            panic!("reservation should be admitted");
+        };
+
+        budget.mark_unknown(&reservation).await.unwrap();
+        assert!(matches!(
+            budget.check(&client).await.unwrap(),
+            BudgetStatus::Available { used: 80, .. }
+        ));
+        assert!(matches!(
+            budget.reserve(&client, Uuid::new_v4(), 21).await.unwrap(),
+            ReservationResult::Exhausted { .. }
+        ));
+
+        assert!(
+            budget
+                .settle(&reservation, 60, "provider_reported")
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            budget.check(&client).await.unwrap(),
+            BudgetStatus::Available { used: 60, .. }
         ));
     }
 }
